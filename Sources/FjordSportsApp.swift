@@ -14,7 +14,7 @@ struct FjordSportsApp: App {
             ContentView()
                 .environmentObject(appState)
                 .preferredColorScheme(.dark)
-                .tint(FjordTheme.electricBlue)
+                .tint(.white)
         }
     }
 

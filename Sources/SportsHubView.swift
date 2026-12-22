@@ -2,7 +2,6 @@ import SwiftUI
 
 struct SportsHubView: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var vpnMonitor = VPNMonitor.shared
 
     @State private var subTab: SportsSubTab = .mySports
     @State private var selectedCategory: SportCategory = .soccer
@@ -77,9 +76,6 @@ struct SportsHubView: View {
                             .tracking(2.5)
                             .foregroundStyle(.white)
 
-                        Circle()
-                            .fill(vpnMonitor.isConnected ? FjordTheme.matchGreen : FjordTheme.amber)
-                            .frame(width: 7, height: 7)
                     }
 
                     Spacer()
@@ -126,6 +122,10 @@ struct SportsHubView: View {
                     Text(currentTimeString)
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.secondary)
+
+                    NuvioSettingsButton {
+                        appState.isSettingsPresented = true
+                    }
                 }
 
                 // Nuvio Outlined Sub-Tabs + Hide Scores Eye Icon
@@ -267,16 +267,16 @@ struct SportsHubView: View {
                                         if appState.favoriteLeagues.contains(league) {
                                             Image(systemName: "star.fill")
                                                 .font(.system(size: 9))
-                                                .foregroundStyle(active ? Color.white : FjordTheme.iceCyan)
+                                                .foregroundStyle(active ? Color.black : Color.white)
                                         }
                                         Text(league.displayName)
                                     }
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 13)
                                     .padding(.vertical, 7)
-                                    .background(active ? FjordTheme.electricBlue : FjordTheme.card, in: Capsule())
-                                    .overlay(Capsule().stroke(active ? FjordTheme.iceCyan : FjordTheme.border, lineWidth: 1))
-                                    .foregroundStyle(active ? Color.white : Color.primary)
+                                    .background(active ? Color.white : FjordTheme.card, in: Capsule())
+                                    .overlay(Capsule().stroke(active ? Color.white : FjordTheme.border, lineWidth: 1))
+                                    .foregroundStyle(active ? Color.black : Color.white)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -342,13 +342,12 @@ struct SportsHubView: View {
     @ViewBuilder
     private var mySportsNuvioSection: some View {
         if appState.isLoadingMySports && mySportsGrouped.isEmpty {
-            HStack {
-                Spacer()
-                ProgressView("Loading Followed Leagues...")
-                    .tint(FjordTheme.iceCyan)
-                    .padding(.vertical, 44)
-                Spacer()
+            VStack(spacing: 14) {
+                ForEach(0..<3, id: \.self) { _ in
+                    SkeletonMatchCard()
+                }
             }
+            .padding(.top, 8)
         } else if mySportsGrouped.isEmpty {
             ContentUnavailableView(
                 "No Fixtures for \(dayLabel(for: appState.selectedDayOffset))",
@@ -402,12 +401,10 @@ struct SportsHubView: View {
             )
 
             if appState.isLoadingSports && allEventsFiltered.isEmpty {
-                HStack {
-                    Spacer()
-                    ProgressView("Loading \(appState.selectedLeague.displayName)...")
-                        .tint(FjordTheme.iceCyan)
-                        .padding(.vertical, 40)
-                    Spacer()
+                VStack(spacing: 12) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        SkeletonMatchCard()
+                    }
                 }
             } else if allEventsFiltered.isEmpty {
                 ContentUnavailableView(
@@ -442,7 +439,7 @@ struct SportsHubView: View {
             ContentUnavailableView(
                 "No Pinned Team Games",
                 systemImage: "pin.slash",
-                description: Text("No games found for your pinned teams (\(appState.pinnedTeams.sorted().joined(separator: ", "))) on \(dayLabel(for: appState.selectedDayOffset)). Add teams in My Fjord.")
+                description: Text("No games found for your pinned teams (\(appState.pinnedTeams.sorted().joined(separator: ", "))) on \(dayLabel(for: appState.selectedDayOffset)). Add teams in My Settings.")
             )
             .padding(.vertical, 40)
         } else {
@@ -470,7 +467,7 @@ struct SportsHubView: View {
             ContentUnavailableView(
                 "No Sports Networks Detected",
                 systemImage: "antenna.radiowaves.left.and.right",
-                description: Text("Load your IPTV playlist in My Fjord to surface ESPN, Sky Sports, TNT Sports, NFL Network, NBA TV, and more.")
+                description: Text("Load your IPTV playlist in My Settings to surface ESPN, Sky Sports, TNT Sports, NFL Network, NBA TV, and more.")
             )
             .padding(.vertical, 40)
         } else {

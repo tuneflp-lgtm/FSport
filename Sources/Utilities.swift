@@ -1,46 +1,44 @@
 import Foundation
 import SwiftUI
-import CFNetwork
 import UniformTypeIdentifiers
 import UserNotifications
 #if os(iOS)
 import UIKit
 #endif
 
-// MARK: - VPN Detector (No special entitlements needed)
+// MARK: - Subtle Tactile Haptics
 
-@MainActor
-final class VPNMonitor: ObservableObject {
-    static let shared = VPNMonitor()
-    @Published private(set) var isConnected: Bool = false
-    private var timer: Timer?
-
-    private init() {
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refresh()
-            }
-        }
+enum HapticsManager {
+    @MainActor
+    static func light() {
+        #if os(iOS)
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+        #endif
     }
 
-    func refresh() {
-        isConnected = Self.detectActiveVPN()
+    @MainActor
+    static func medium() {
+        #if os(iOS)
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.impactOccurred()
+        #endif
     }
 
-    static func detectActiveVPN() -> Bool {
-        guard let cfDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
-              let scopes = cfDict["__SCOPED__"] as? [String: Any] else {
-            return false
-        }
-        let vpnPrefixes = ["tap", "tun", "ppp", "ipsec", "utun"]
-        for key in scopes.keys {
-            let lower = key.lowercased()
-            if vpnPrefixes.contains(where: { lower.hasPrefix($0) }) {
-                return true
-            }
-        }
-        return false
+    @MainActor
+    static func selection() {
+        #if os(iOS)
+        let gen = UISelectionFeedbackGenerator()
+        gen.selectionChanged()
+        #endif
+    }
+
+    @MainActor
+    static func success() {
+        #if os(iOS)
+        let gen = UINotificationFeedbackGenerator()
+        gen.notificationOccurred(.success)
+        #endif
     }
 }
 

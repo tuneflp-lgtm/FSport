@@ -320,7 +320,7 @@ struct PlayerTrack: Identifiable, Hashable {
 }
 
 struct AppBackupPayload: Codable {
-    var version: Int = 2
+    var version: Int = 6
     var exportedAt: Date = Date()
     var playlists: [PlaylistConfig]
     var favoriteChannelIDs: [String]
@@ -341,7 +341,6 @@ struct AppBackupPayload: Codable {
     var keepScreenAwake: Bool
     var externalPlayer: ExternalPlayerApp
     var proxyConfig: ProxyConfig
-    var vpnKillSwitchEnabled: Bool
     var qualityPriorityEnabled: Bool
     var scoreRefreshInterval: ScoreRefreshInterval
     var playlistRefreshInterval: PlaylistRefreshInterval
@@ -742,4 +741,68 @@ struct IndexedChannel {
     let isSportsOrEvent: Bool
     let haystackLower: String
     let tokens: Set<String>
+}
+
+
+// MARK: - Live Stream Technical Info Badges (FHD / FPS / Codec / Audio)
+
+struct StreamTechInfo: Equatable {
+    var resolution: String?
+    var fps: String?
+    var videoCodec: String?
+    var audioChannels: String?
+    var audioCodec: String?
+
+    func badges(fallbackChannelName: String) -> [String] {
+        var result: [String] = []
+        if let res = resolution, !res.isEmpty {
+            result.append(res)
+        } else {
+            let upper = fallbackChannelName.uppercased()
+            if upper.contains("4K") || upper.contains("UHD") || upper.contains("2160") {
+                result.append("4K")
+            } else if upper.contains("FHD") || upper.contains("1080") {
+                result.append("FHD")
+            } else if upper.contains("HD") || upper.contains("720") {
+                result.append("HD")
+            }
+        }
+        if let fps = fps, !fps.isEmpty {
+            result.append(fps)
+        } else {
+            let upper = fallbackChannelName.uppercased()
+            if upper.contains("60FPS") || upper.contains("60 FPS") { result.append("60 FPS") }
+            else if upper.contains("50FPS") || upper.contains("50 FPS") { result.append("50 FPS") }
+        }
+        if let vc = videoCodec, !vc.isEmpty { result.append(vc) }
+        if let ac = audioChannels, !ac.isEmpty { result.append(ac) }
+        if let aud = audioCodec, !aud.isEmpty { result.append(aud) }
+        return result
+    }
+}
+
+
+// MARK: - Nuvio Live TV Group Card, Library & Discover Models
+
+struct CategorySummary: Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let count: Int
+    let isPinned: Bool
+    let previewLogoURLs: [URL]
+}
+
+enum LibrarySubTab: String, CaseIterable, Identifiable {
+    case channels = "Channels"
+    case teamsAndLeagues = "Teams & Leagues"
+    case reminders = "Reminders"
+    var id: String { rawValue }
+}
+
+enum DiscoverFilter: String, CaseIterable, Identifiable {
+    case sports = "Sports"
+    case uhd4k = "4K / UHD"
+    case favorites = "Saved"
+    case all = "All TV"
+    var id: String { rawValue }
 }

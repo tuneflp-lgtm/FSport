@@ -1,22 +1,28 @@
 import SwiftUI
 
 enum FjordTheme {
-    // Black & Blue palette matched to the F SPORT metallic blue logo
-    static let canvas = Color(red: 0.02, green: 0.024, blue: 0.032)          // #050608 OLED Black
-    static let canvasDeep = Color(red: 0.035, green: 0.055, blue: 0.085)     // Subtle deep fjord navy wash
-    static let card = Color(red: 0.055, green: 0.072, blue: 0.10)            // #0E121A
-    static let cardElevated = Color(red: 0.08, green: 0.108, blue: 0.15)     // #141B26
-    static let border = Color.white.opacity(0.08)
-    static let electricBlue = Color(red: 0.09, green: 0.66, blue: 0.94)      // #18A8F0 logo metallic blue
-    static let iceCyan = Color(red: 0.25, green: 0.82, blue: 1.0)            // #40D1FF logo highlight
-    static let deepBlue = Color(red: 0.05, green: 0.30, blue: 0.56)          // #0D4D8F logo shadow blue
-    static let liveRed = Color(red: 0.96, green: 0.22, blue: 0.28)           // Live game status dot
-    static let matchGreen = Color(red: 0.16, green: 0.82, blue: 0.48)        // Confirmed matched feed
-    static let amber = Color(red: 0.96, green: 0.64, blue: 0.12)             // Hide / warning action
+    // Nuvio-matched OLED Black & Neutral Charcoal palette
+    static let canvas = Color.black                                         // #000000 Pure OLED Black
+    static let canvasDeep = Color(red: 0.04, green: 0.04, blue: 0.045)      // Subtle top charcoal wash
+    static let card = Color(red: 0.082, green: 0.082, blue: 0.09)           // #151517 Nuvio dark card
+    static let cardElevated = Color(red: 0.125, green: 0.125, blue: 0.135)  // #202022 Elevated pill/card
+    static let border = Color.white.opacity(0.09)
+    static let borderStrong = Color.white.opacity(0.22)
+
+    // Neutral Nuvio accents (crisp white & soft silver)
+    static let electricBlue = Color.white.opacity(0.92)                     // Primary crisp highlight
+    static let iceCyan = Color.white                                        // Secondary crisp highlight
+    static let deepBlue = Color(red: 0.16, green: 0.16, blue: 0.18)         // Neutral charcoal badge fill
+    static let mutedText = Color(white: 0.62)
+
+    // Semantic status accents (only for live status, matched feeds, and warnings)
+    static let liveRed = Color(red: 0.96, green: 0.24, blue: 0.28)
+    static let matchGreen = Color(red: 0.18, green: 0.82, blue: 0.48)
+    static let amber = Color(red: 0.96, green: 0.64, blue: 0.12)
 
     static var backgroundGradient: LinearGradient {
         LinearGradient(
-            colors: [canvasDeep, canvas, canvas],
+            colors: [canvas, canvas],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -24,7 +30,7 @@ enum FjordTheme {
 
     static var blueAccentGradient: LinearGradient {
         LinearGradient(
-            colors: [iceCyan, electricBlue, deepBlue],
+            colors: [Color.white, Color(white: 0.78)],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
@@ -41,8 +47,8 @@ struct FjordCardStyle: ViewModifier {
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(
-                        highlighted ? FjordTheme.electricBlue : FjordTheme.border,
-                        lineWidth: highlighted ? 1.6 : 1
+                        highlighted ? Color.white.opacity(0.45) : FjordTheme.border,
+                        lineWidth: highlighted ? 1.4 : 1
                     )
             )
     }
@@ -52,71 +58,132 @@ extension View {
     func fjordCard(highlighted: Bool = false, cornerRadius: CGFloat = 16) -> some View {
         modifier(FjordCardStyle(highlighted: highlighted, cornerRadius: cornerRadius))
     }
+
+    func nuvioDisplayTitle() -> some View {
+        self
+            .font(.system(size: 32, weight: .heavy, design: .default))
+            .tracking(-0.6)
+            .foregroundStyle(.white)
+    }
 }
 
-struct FSportBrandHeader: View {
-    let vpnConnected: Bool
-    var onMultiViewTap: (() -> Void)? = nil
+// MARK: - Nuvio Top-Right Circular "My Settings" Button
+
+struct NuvioSettingsButton: View {
+    let action: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            // Geometric F-Slash mark matching the metallic blue logo
-            HStack(spacing: 3) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(FjordTheme.blueAccentGradient)
-                    .frame(width: 4, height: 22)
-                    .rotationEffect(.degrees(16))
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(FjordTheme.iceCyan)
-                    .frame(width: 4, height: 18)
-                    .rotationEffect(.degrees(16))
-                    .offset(y: 2)
-            }
-
-            HStack(spacing: 5) {
-                Text("F")
-                    .font(.system(size: 20, weight: .black, design: .rounded))
-                    .foregroundStyle(FjordTheme.blueAccentGradient)
-                Text("SPORT")
-                    .font(.system(size: 18, weight: .bold, design: .rounded))
-                    .tracking(4)
+        Button {
+            HapticsManager.light()
+            action()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(FjordTheme.cardElevated)
+                    .frame(width: 38, height: 38)
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
             }
-
-            Spacer()
-
-            // Live VPN Status Indicator
-            HStack(spacing: 5) {
-                Image(systemName: vpnConnected ? "lock.shield.fill" : "shield.slash.fill")
-                    .font(.caption2.bold())
-                Text(vpnConnected ? "VPN" : "NO VPN")
-                    .font(.caption2.weight(.bold))
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(
-                (vpnConnected ? FjordTheme.electricBlue : FjordTheme.amber).opacity(0.18),
-                in: Capsule()
-            )
             .overlay(
-                Capsule().stroke(
-                    (vpnConnected ? FjordTheme.electricBlue : FjordTheme.amber).opacity(0.5),
-                    lineWidth: 1
-                )
+                Circle().stroke(Color.white.opacity(0.16), lineWidth: 1)
             )
-            .foregroundStyle(vpnConnected ? FjordTheme.iceCyan : FjordTheme.amber)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("My Settings")
+    }
+}
 
-            if let onMultiViewTap {
-                Button(action: onMultiViewTap) {
-                    Image(systemName: "rectangle.split.2x1.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .background(FjordTheme.cardElevated, in: Circle())
-                        .overlay(Circle().stroke(FjordTheme.border, lineWidth: 1))
+// MARK: - Skeleton Shimmer Loading Components
+
+struct SkeletonShimmerModifier: ViewModifier {
+    @State private var phase: CGFloat = 0.35
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(phase)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    phase = 0.82
                 }
-                .buttonStyle(.plain)
+            }
+    }
+}
+
+extension View {
+    func skeletonShimmer() -> some View {
+        modifier(SkeletonShimmerModifier())
+    }
+}
+
+struct SkeletonMatchCard: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                RoundedRectangle(cornerRadius: 6).fill(FjordTheme.cardElevated).frame(width: 54, height: 12)
+                Spacer()
+                RoundedRectangle(cornerRadius: 6).fill(FjordTheme.cardElevated).frame(width: 96, height: 12)
+            }
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    Circle().fill(FjordTheme.cardElevated).frame(width: 26, height: 26)
+                    RoundedRectangle(cornerRadius: 6).fill(FjordTheme.cardElevated).frame(width: 120, height: 14)
+                    Spacer()
+                }
+                HStack(spacing: 10) {
+                    Circle().fill(FjordTheme.cardElevated).frame(width: 26, height: 26)
+                    RoundedRectangle(cornerRadius: 6).fill(FjordTheme.cardElevated).frame(width: 100, height: 14)
+                    Spacer()
+                }
+            }
+            HStack {
+                RoundedRectangle(cornerRadius: 6).fill(FjordTheme.cardElevated).frame(width: 130, height: 12)
+                Spacer()
+                RoundedRectangle(cornerRadius: 10).fill(FjordTheme.cardElevated).frame(width: 34, height: 34)
             }
         }
+        .padding(14)
+        .background(FjordTheme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(FjordTheme.border, lineWidth: 1))
+        .skeletonShimmer()
+    }
+}
+
+struct SkeletonRowPlaceholder: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 10).fill(FjordTheme.cardElevated).frame(width: 44, height: 44)
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: 5).fill(FjordTheme.cardElevated).frame(width: 150, height: 13)
+                RoundedRectangle(cornerRadius: 5).fill(FjordTheme.cardElevated).frame(width: 90, height: 10)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .fjordCard(cornerRadius: 14)
+        .skeletonShimmer()
+    }
+}
+
+// MARK: - Floating Toast Pill
+
+struct NuvioToastPill: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+            Text(message)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color(red: 0.14, green: 0.14, blue: 0.16).opacity(0.96), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.55), radius: 12, y: 4)
     }
 }

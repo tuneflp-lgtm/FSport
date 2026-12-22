@@ -2,11 +2,33 @@ import SwiftUI
 import UIKit
 import AVKit
 import AVFoundation
+import CoreMedia
 #if canImport(MobileVLCKit)
 import MobileVLCKit
 #endif
 
-// MARK: - PiP Session Holder (keeps AVPlayer + PiP alive if SwiftUI dismisses while PiP is active)
+// MARK: - Seek Request Token
+
+struct PlayerSeekRequest: Equatable {
+    let id = UUID()
+    let deltaSeconds: Double
+}
+
+// MARK: - AirPlay Route Picker Button
+
+struct AirPlayRoutePickerButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.activeTintColor = UIColor(red: 0.25, green: 0.82, blue: 1.0, alpha: 1.0)
+        picker.tintColor = .white
+        picker.prioritizesVideoDevices = true
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+// MARK: - PiP Session Holder (keeps AVPlayer + PiP alive if SwiftUI dismisses while System PiP is active)
 
 @MainActor
 final class PiPRetainer {
@@ -29,7 +51,7 @@ final class PiPRetainer {
     }
 }
 
-// MARK: - Fullscreen Player (Level 2 Dual Engine + Portrait PiP + Backup Feeds Switcher)
+// MARK: - Fullscreen Player (Level 2 Dual Engine + Fjord Controls + System PiP + In-App PiP + Backup Feeds)
 
 struct PlayerView: View {
     @EnvironmentObject var appState: AppState
@@ -38,6 +60,8 @@ struct PlayerView: View {
     @State private var activeEngine: PlayerEngine = .avplayer
     @State private var aspectMode: VideoAspectMode = .fit
     @State private var isMuted: Bool = false
+    @State private var isPaused: Bool = false
+    @State private var seekRequest: PlayerSeekRequest? = nil
     @State private var showControls: Bool = true
     @State private var reloadToken: UUID = UUID()
     @State private var pipToggleTrigger: UUID? = nil
@@ -50,6 +74,7 @@ struct PlayerView: View {
     @State private var showTracksSheet: Bool = false
     @State private var showFeedsSheet: Bool = false
     @State private var statusMessage: String?
+    @State private var techInfo: StreamTechInfo = StreamTechInfo()
 
     var body: some View {
         ZStack {
@@ -60,6 +85,8 @@ struct PlayerView: View {
                 engine: activeEngine,
                 aspectMode: aspectMode,
                 isMuted: isMuted,
+                isPaused: isPaused,
+                seekRequest: seekRequest,
                 reloadToken: reloadToken,
                 pipToggleTrigger: pipToggleTrigger,
                 selectedAudioTrackID: selectedAudioTrackID,
@@ -78,6 +105,9 @@ struct PlayerView: View {
                 },
                 onPiPStateChange: { active in
                     isPiPActive = active
+                },
+                onTechInfoUpdate: { info in
+                    techInfo = info
                 }
             )
             .ignoresSafeArea()
@@ -90,18 +120,59 @@ struct PlayerView: View {
 
             if showControls {
                 VStack {
-                    // Top bar
+                    // Top bar (Fjord Style)
                     HStack(spacing: 8) {
-                        Button {
-                            appState.isPlayerExpanded = false
+                        // Overflow Menu (3 vertical dots)
+                        Menu {
+                            Button {
+                                HapticsManager.light()
+                                activeEngine = (activeEngine == .vlc) ? .avplayer : .vlc
+                                reloadToken = UUID()
+                                appState.showToast(activeEngine == .vlc ? "Switched to VLCKit" : "Switched to AVPlayer")
+                            } label: {
+                                Label("Switch Engine (\(activeEngine == .vlc ? "to AVPlayer" : "to VLCKit"))", systemImage: "cpu")
+                            }
+                            Button {
+                                let all = VideoAspectMode.allCases
+                                if let idx = all.firstIndex(of: aspectMode) {
+                                    aspectMode = all[(idx + 1) % all.count]
+                                }
+                            } label: {
+                                Label("Aspect Ratio: \(aspectMode.rawValue)", systemImage: "aspectratio")
+                            }
+                            Button {
+                                showTracksSheet = true
+                            } label: {
+                                Label("Audio & Subtitles", systemImage: "captions.bubble")
+                            }
+                            Button {
+                                reloadToken = UUID()
+                            } label: {
+                                Label("Reconnect Stream", systemImage: "arrow.clockwise")
+                            }
+                            Button {
+                                appState.isPlayerExpanded = false
+                                appState.isInAppPiP = false
+                                appState.isMultiViewPresented = true
+                            } label: {
+                                Label("Open in Multi-View", systemImage: "rectangle.split.2x2")
+                            }
+                            Divider()
+                            ForEach(ExternalPlayerApp.allCases) { ext in
+                                Button {
+                                    ExternalPlayerLauncher.open(channel: channel, in: ext)
+                                } label: {
+                                    Label("Open in \(ext.rawValue)", systemImage: "arrow.up.right.square")
+                                }
+                            }
                         } label: {
-                            Image(systemName: "chevron.down")
-                                .font(.headline.bold())
+                            Image(systemName: "ellipsis")
+                                .rotationEffect(.degrees(90))
+                                .font(.subheadline.bold())
                                 .foregroundStyle(.white)
                                 .frame(width: 36, height: 36)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .background(Color.black.opacity(0.45), in: Circle())
                         }
-                        .buttonStyle(.plain)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(appState.displayName(for: channel))
@@ -130,7 +201,7 @@ struct PlayerView: View {
 
                         Spacer()
 
-                        // In-Player Backup Feeds Switcher (shown when playing a Sports Hub match)
+                        // In-Player Backup Feeds Switcher
                         if appState.activeEventFeeds.count > 1 {
                             Button {
                                 showFeedsSheet = true
@@ -149,7 +220,25 @@ struct PlayerView: View {
                             .buttonStyle(.plain)
                         }
 
-                        // Portrait & Landscape Picture-in-Picture Button
+                        // AirPlay Button
+                        AirPlayRoutePickerButton()
+                            .frame(width: 34, height: 34)
+                            .background(Color.black.opacity(0.45), in: Circle())
+
+                        // In-App Floating PiP (minimize while browsing F Sport)
+                        Button {
+                            appState.isInAppPiP = true
+                            appState.isPlayerExpanded = false
+                        } label: {
+                            Image(systemName: "rectangle.inset.bottomright.filled")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .background(Color.black.opacity(0.45), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        // Native System PiP (watch outside the app)
                         Button {
                             if activeEngine == .vlc {
                                 activeEngine = .avplayer
@@ -163,93 +252,128 @@ struct PlayerView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(isPiPActive ? FjordTheme.iceCyan : Color.white)
                                 .frame(width: 34, height: 34)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .background(Color.black.opacity(0.45), in: Circle())
                         }
                         .buttonStyle(.plain)
 
-                        // Engine Switcher (AVPlayer <-> VLCKit)
+                        // Close / Minimize to In-App PiP
                         Button {
-                            activeEngine = (activeEngine == .vlc) ? .avplayer : .vlc
-                            reloadToken = UUID()
+                            appState.isInAppPiP = true
+                            appState.isPlayerExpanded = false
                         } label: {
-                            Text(activeEngine == .vlc ? "VLC" : "AVP")
-                                .font(.caption2.bold())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(FjordTheme.electricBlue.opacity(0.85), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-
-                        // Aspect Ratio Cycle
-                        Button {
-                            let all = VideoAspectMode.allCases
-                            if let idx = all.firstIndex(of: aspectMode) {
-                                aspectMode = all[(idx + 1) % all.count]
-                            }
-                        } label: {
-                            Text(aspectMode.rawValue)
-                                .font(.caption2.bold())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-
-                        // Audio / Subtitles Picker
-                        Button {
-                            showTracksSheet = true
-                        } label: {
-                            Image(systemName: "captions.bubble.fill")
-                                .font(.caption)
-                                .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(.ultraThinMaterial, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        // Multi-View + External Player Menu
-                        Menu {
-                            Button {
-                                isMuted.toggle()
-                            } label: {
-                                Label(isMuted ? "Unmute" : "Mute", systemImage: isMuted ? "speaker.wave.2" : "speaker.slash")
-                            }
-                            Button {
-                                reloadToken = UUID()
-                            } label: {
-                                Label("Reconnect Stream", systemImage: "arrow.clockwise")
-                            }
-                            Button {
-                                appState.isPlayerExpanded = false
-                                appState.isMultiViewPresented = true
-                            } label: {
-                                Label("Open in Multi-View", systemImage: "rectangle.split.2x2")
-                            }
-                            Divider()
-                            ForEach(ExternalPlayerApp.allCases) { ext in
-                                Button {
-                                    ExternalPlayerLauncher.open(channel: channel, in: ext)
-                                } label: {
-                                    Label("Open in \(ext.rawValue)", systemImage: "arrow.up.right.square")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
+                            Image(systemName: "xmark")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(.white)
                                 .frame(width: 34, height: 34)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .background(Color.black.opacity(0.45), in: Circle())
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 14)
                     .background(
                         LinearGradient(colors: [Color.black.opacity(0.8), Color.clear], startPoint: .top, endPoint: .bottom)
                     )
 
                     Spacer()
+
+                    // Center Playback Controls (-10s / Play-Pause / +10s)
+                    HStack(spacing: 36) {
+                        Button {
+                            seekRequest = PlayerSeekRequest(deltaSeconds: -10)
+                        } label: {
+                            Image(systemName: "gobackward.10")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 48, height: 48)
+                                .background(Color.black.opacity(0.42), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            isPaused.toggle()
+                        } label: {
+                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 64, height: 64)
+                                .background(Color.black.opacity(0.5), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            seekRequest = PlayerSeekRequest(deltaSeconds: 10)
+                        } label: {
+                            Image(systemName: "goforward.10")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 48, height: 48)
+                                .background(Color.black.opacity(0.42), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    // Bottom Bar: Waveform/Mute + LIVE pill + Tech Badges + Engine pill
+                    HStack(spacing: 10) {
+                        Button {
+                            isMuted.toggle()
+                        } label: {
+                            Image(systemName: isMuted ? "speaker.slash.fill" : "waveform")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(Color.black.opacity(0.45), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        HStack(spacing: 5) {
+                            Circle().fill(FjordTheme.liveRed).frame(width: 7, height: 7)
+                            Text("LIVE")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+
+                        let badges = techInfo.badges(fallbackChannelName: channel.name)
+                        if !badges.isEmpty {
+                            HStack(spacing: 5) {
+                                ForEach(badges.prefix(4), id: \.self) { badge in
+                                    Text(badge)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(Color.white.opacity(0.9))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        Button {
+                            HapticsManager.light()
+                            activeEngine = (activeEngine == .vlc) ? .avplayer : .vlc
+                            reloadToken = UUID()
+                            appState.showToast(activeEngine == .vlc ? "Switched to VLCKit" : "Switched to AVPlayer")
+                        } label: {
+                            Text(activeEngine == .vlc ? "VLC" : "AVP")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.92), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 14)
+                    .background(
+                        LinearGradient(colors: [Color.clear, Color.black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
+                    )
                 }
             }
         }
@@ -257,6 +381,7 @@ struct PlayerView: View {
             DragGesture(minimumDistance: 40)
                 .onEnded { value in
                     if value.translation.height > 80 {
+                        appState.isInAppPiP = true
                         appState.isPlayerExpanded = false
                     }
                 }
@@ -272,6 +397,8 @@ struct PlayerView: View {
             activeEngine = appState.resolvedEngine(for: channel)
             selectedAudioTrackID = nil
             selectedSubtitleTrackID = nil
+            isPaused = false
+            techInfo = StreamTechInfo()
             reloadToken = UUID()
         }
         .sheet(isPresented: $showTracksSheet) {
@@ -287,6 +414,181 @@ struct PlayerView: View {
             BackupFeedsSheet(currentChannel: channel)
                 .environmentObject(appState)
                 .presentationDetents([.medium])
+        }
+    }
+}
+
+// MARK: - Draggable In-App Floating PiP Video Window (Watch While Browsing Any Tab)
+
+struct InAppPiPOverlayView: View {
+    @EnvironmentObject var appState: AppState
+    let channel: Channel
+
+    @State private var activeEngine: PlayerEngine = .avplayer
+    @State private var isMuted: Bool = false
+    @State private var isPaused: Bool = false
+    @State private var reloadToken = UUID()
+    @State private var pipToggleTrigger: UUID? = nil
+    @State private var pendingPiP: Bool = false
+    @State private var showOverlayControls: Bool = true
+    @State private var positionOffset: CGSize = .zero
+    @GestureState private var dragDelta: CGSize = .zero
+
+    var body: some View {
+        let pipWidth: CGFloat = 224
+        let pipHeight: CGFloat = 126
+
+        ZStack {
+            Color.black
+
+            DualEnginePlayerSurface(
+                channel: channel,
+                engine: activeEngine,
+                aspectMode: .fill,
+                isMuted: isMuted,
+                isPaused: isPaused,
+                reloadToken: reloadToken,
+                pipToggleTrigger: pipToggleTrigger,
+                showsNativeControls: false,
+                onStatusChange: { msg in
+                    if pendingPiP && msg == nil && activeEngine == .avplayer {
+                        pendingPiP = false
+                        pipToggleTrigger = UUID()
+                    }
+                }
+            )
+
+            if showOverlayControls {
+                VStack {
+                    HStack(spacing: 6) {
+                        Text(appState.displayName(for: channel))
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            appState.activeChannel = nil
+                            appState.isInAppPiP = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 24, height: 24)
+                                .background(Color.black.opacity(0.6), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(6)
+
+                    Spacer()
+
+                    HStack(spacing: 8) {
+                        Button {
+                            isPaused.toggle()
+                        } label: {
+                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 26, height: 26)
+                                .background(Color.black.opacity(0.6), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            isMuted.toggle()
+                        } label: {
+                            Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 26, height: 26)
+                                .background(Color.black.opacity(0.6), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        // Pop out to System iOS PiP
+                        Button {
+                            if activeEngine == .vlc {
+                                activeEngine = .avplayer
+                                pendingPiP = true
+                                reloadToken = UUID()
+                            } else {
+                                pipToggleTrigger = UUID()
+                            }
+                        } label: {
+                            Image(systemName: "pip.enter")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 26, height: 26)
+                                .background(Color.black.opacity(0.6), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        // Expand back to Fullscreen
+                        Button {
+                            HapticsManager.light()
+                            appState.isInAppPiP = false
+                            appState.isPlayerExpanded = true
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.black)
+                                .frame(width: 26, height: 26)
+                                .background(Color.white.opacity(0.92), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(6)
+                }
+                .background(
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.55), Color.clear, Color.black.opacity(0.6)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+        }
+        .frame(width: pipWidth, height: pipHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(FjordTheme.electricBlue, lineWidth: 1.6)
+        )
+        .shadow(color: Color.black.opacity(0.65), radius: 14, y: 6)
+        .offset(
+            x: positionOffset.width + dragDelta.width,
+            y: positionOffset.height + dragDelta.height
+        )
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showOverlayControls.toggle()
+            }
+        }
+        .gesture(
+            DragGesture()
+                .updating($dragDelta) { value, state, _ in
+                    state = value.translation
+                }
+                .onEnded { value in
+                    positionOffset.width += value.translation.width
+                    positionOffset.height += value.translation.height
+                    // Keep floating window within sensible bounds
+                    positionOffset.width = min(max(positionOffset.width, -160), 24)
+                    positionOffset.height = min(max(positionOffset.height, -520), 20)
+                }
+        )
+        .onAppear {
+            activeEngine = appState.resolvedEngine(for: channel)
+            PiPRetainer.shared.onRestorePlayerUI = {
+                appState.isInAppPiP = false
+                appState.isPlayerExpanded = true
+            }
+        }
+        .onChange(of: channel.id) { _, _ in
+            activeEngine = appState.resolvedEngine(for: channel)
+            reloadToken = UUID()
         }
     }
 }
@@ -358,6 +660,8 @@ struct DualEnginePlayerSurface: View {
     let engine: PlayerEngine
     let aspectMode: VideoAspectMode
     let isMuted: Bool
+    var isPaused: Bool = false
+    var seekRequest: PlayerSeekRequest? = nil
     let reloadToken: UUID
     var pipToggleTrigger: UUID? = nil
     var selectedAudioTrackID: String? = nil
@@ -366,6 +670,7 @@ struct DualEnginePlayerSurface: View {
     var onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)? = nil
     var onStatusChange: ((String?) -> Void)? = nil
     var onPiPStateChange: ((Bool) -> Void)? = nil
+    var onTechInfoUpdate: ((StreamTechInfo) -> Void)? = nil
 
     var body: some View {
         Group {
@@ -378,11 +683,14 @@ struct DualEnginePlayerSurface: View {
                     proxyURL: appState.proxyConfig.formattedURL,
                     autoReconnectSeconds: appState.autoReconnectSeconds,
                     isMuted: isMuted,
+                    isPaused: isPaused,
+                    seekRequest: seekRequest,
                     reloadToken: reloadToken,
                     selectedAudioTrackID: selectedAudioTrackID,
                     selectedSubtitleTrackID: selectedSubtitleTrackID,
                     onTracksLoaded: onTracksLoaded,
-                    onStatusChange: onStatusChange
+                    onStatusChange: onStatusChange,
+                    onTechInfoUpdate: onTechInfoUpdate
                 )
                 #else
                 AVPlayerLayerRepresentable(
@@ -394,13 +702,16 @@ struct DualEnginePlayerSurface: View {
                     autoReconnectSeconds: appState.autoReconnectSeconds,
                     aspectMode: aspectMode,
                     isMuted: isMuted,
+                    isPaused: isPaused,
+                    seekRequest: seekRequest,
                     reloadToken: reloadToken,
                     pipToggleTrigger: pipToggleTrigger,
                     selectedAudioTrackID: selectedAudioTrackID,
                     selectedSubtitleTrackID: selectedSubtitleTrackID,
                     onTracksLoaded: onTracksLoaded,
                     onStatusChange: onStatusChange,
-                    onPiPStateChange: onPiPStateChange
+                    onPiPStateChange: onPiPStateChange,
+                    onTechInfoUpdate: onTechInfoUpdate
                 )
                 #endif
             } else {
@@ -413,13 +724,16 @@ struct DualEnginePlayerSurface: View {
                     autoReconnectSeconds: appState.autoReconnectSeconds,
                     aspectMode: aspectMode,
                     isMuted: isMuted,
+                    isPaused: isPaused,
+                    seekRequest: seekRequest,
                     reloadToken: reloadToken,
                     pipToggleTrigger: pipToggleTrigger,
                     selectedAudioTrackID: selectedAudioTrackID,
                     selectedSubtitleTrackID: selectedSubtitleTrackID,
                     onTracksLoaded: onTracksLoaded,
                     onStatusChange: onStatusChange,
-                    onPiPStateChange: onPiPStateChange
+                    onPiPStateChange: onPiPStateChange,
+                    onTechInfoUpdate: onTechInfoUpdate
                 )
             }
         }
@@ -468,6 +782,8 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
     let autoReconnectSeconds: Int
     let aspectMode: VideoAspectMode
     let isMuted: Bool
+    let isPaused: Bool
+    let seekRequest: PlayerSeekRequest?
     let reloadToken: UUID
     let pipToggleTrigger: UUID?
     let selectedAudioTrackID: String?
@@ -475,6 +791,7 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
     let onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?
     let onStatusChange: ((String?) -> Void)?
     let onPiPStateChange: ((Bool) -> Void)?
+    let onTechInfoUpdate: ((StreamTechInfo) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -494,7 +811,8 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
             isMuted: isMuted,
             reloadToken: reloadToken,
             onTracksLoaded: onTracksLoaded,
-            onStatusChange: onStatusChange
+            onStatusChange: onStatusChange,
+            onTechInfoUpdate: onTechInfoUpdate
         )
         return view
     }
@@ -506,7 +824,13 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
         case .wide16x9: uiView.playerLayer.videoGravity = .resize
         }
         context.coordinator.player?.isMuted = isMuted
+        context.coordinator.setPaused(isPaused)
         context.coordinator.applySelectedTracks(audioID: selectedAudioTrackID, subtitleID: selectedSubtitleTrackID)
+
+        if let req = seekRequest, req.id != context.coordinator.lastSeekID {
+            context.coordinator.lastSeekID = req.id
+            context.coordinator.seekBy(seconds: req.deltaSeconds)
+        }
 
         if context.coordinator.currentURL != url || context.coordinator.currentReloadToken != reloadToken {
             context.coordinator.loadStream(
@@ -519,7 +843,8 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
                 isMuted: isMuted,
                 reloadToken: reloadToken,
                 onTracksLoaded: onTracksLoaded,
-                onStatusChange: onStatusChange
+                onStatusChange: onStatusChange,
+                onTechInfoUpdate: onTechInfoUpdate
             )
         }
 
@@ -540,6 +865,8 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
         var currentURL: URL?
         var currentReloadToken: UUID?
         var lastPiPTrigger: UUID?
+        var lastSeekID: UUID?
+        private var lastPaused: Bool = false
         private var onPiPStateChange: ((Bool) -> Void)?
         private var stallTimer: Timer?
         private var stallElapsed: Int = 0
@@ -564,6 +891,25 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
             }
         }
 
+        func setPaused(_ paused: Bool) {
+            guard paused != lastPaused else { return }
+            lastPaused = paused
+            if paused {
+                player?.pause()
+            } else {
+                player?.play()
+            }
+        }
+
+        func seekBy(seconds: Double) {
+            guard let av = player else { return }
+            let current = av.currentTime()
+            guard current.isNumeric else { return }
+            let targetSec = max(0, CMTimeGetSeconds(current) + seconds)
+            let target = CMTime(seconds: targetSec, preferredTimescale: 600)
+            av.seek(to: target)
+        }
+
         func togglePiP() {
             guard let pip = pipController else { return }
             if pip.isPictureInPictureActive {
@@ -571,7 +917,6 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
             } else if pip.isPictureInPicturePossible {
                 pip.startPictureInPicture()
             } else {
-                // Retry briefly once video frames render
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                     guard let pip = self?.pipController, pip.isPictureInPicturePossible, !pip.isPictureInPictureActive else { return }
                     pip.startPictureInPicture()
@@ -589,10 +934,12 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
             isMuted: Bool,
             reloadToken: UUID,
             onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?,
-            onStatusChange: ((String?) -> Void)?
+            onStatusChange: ((String?) -> Void)?,
+            onTechInfoUpdate: ((StreamTechInfo) -> Void)?
         ) {
             stallTimer?.invalidate()
             stallElapsed = 0
+            lastPaused = false
             currentURL = url
             currentReloadToken = reloadToken
 
@@ -618,6 +965,40 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
             Task { [weak self] in
                 let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible)
                 let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible)
+
+                var info = StreamTechInfo()
+                if let vTrack = (try? await asset.loadTracks(withMediaType: .video))?.first {
+                    if let size = try? await vTrack.load(.naturalSize) {
+                        let h = max(abs(size.height), abs(size.width) * 9.0 / 16.0)
+                        if h >= 2000 { info.resolution = "4K" }
+                        else if h >= 1000 { info.resolution = "FHD" }
+                        else if h >= 700 { info.resolution = "HD" }
+                        else if h > 0 { info.resolution = "SD" }
+                    }
+                    if let fps = try? await vTrack.load(.nominalFrameRate), fps > 1 {
+                        info.fps = "\(Int(round(fps))) FPS"
+                    }
+                    if let descs = try? await vTrack.load(.formatDescriptions), let first = descs.first {
+                        let sub = CMFormatDescriptionGetMediaSubType(first)
+                        if sub == kCMVideoCodecType_HEVC || sub == kCMVideoCodecType_HEVCWithAlpha {
+                            info.videoCodec = "HEVC"
+                        } else if sub == kCMVideoCodecType_H264 {
+                            info.videoCodec = "H.264"
+                        }
+                    }
+                }
+                if let aTrack = (try? await asset.loadTracks(withMediaType: .audio))?.first,
+                   let descs = try? await aTrack.load(.formatDescriptions), let first = descs.first {
+                    let sub = CMFormatDescriptionGetMediaSubType(first)
+                    if sub == kAudioFormatMPEG4AAC { info.audioCodec = "AAC" }
+                    else if sub == kAudioFormatAC3 { info.audioCodec = "AC3" }
+                    else if sub == kAudioFormatEnhancedAC3 { info.audioCodec = "EAC3" }
+                    if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(first)?.pointee {
+                        if asbd.mChannelsPerFrame >= 6 { info.audioChannels = "5.1" }
+                        else if asbd.mChannelsPerFrame == 2 { info.audioChannels = "Stereo" }
+                    }
+                }
+
                 await MainActor.run {
                     self?.audibleGroup = audioGroup
                     self?.legibleGroup = subGroup
@@ -628,12 +1009,14 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
                         PlayerTrack(id: "av-s-\(idx)", index: Int32(idx), name: opt.displayName)
                     }
                     onTracksLoaded?(aTracks, sTracks)
+                    onTechInfoUpdate?(info)
                 }
             }
 
             if autoReconnectSeconds > 0 {
                 stallTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                     guard let self, let av = self.player, let currentItem = av.currentItem else { return }
+                    if self.lastPaused { return }
                     if currentItem.status == .failed {
                         self.stallElapsed += 2
                     } else if av.timeControlStatus == .waitingToPlayAtSpecifiedRate {
@@ -713,7 +1096,6 @@ struct AVPlayerLayerRepresentable: UIViewRepresentable {
         func teardown() {
             stallTimer?.invalidate()
             stallTimer = nil
-            // Keep stream playing if floating in Picture-in-Picture
             if pipController?.isPictureInPictureActive == true {
                 Task { @MainActor [weak self] in
                     PiPRetainer.shared.retain(player: self?.player, pip: self?.pipController)
@@ -736,11 +1118,14 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
     let proxyURL: String?
     let autoReconnectSeconds: Int
     let isMuted: Bool
+    let isPaused: Bool
+    let seekRequest: PlayerSeekRequest?
     let reloadToken: UUID
     let selectedAudioTrackID: String?
     let selectedSubtitleTrackID: String?
     let onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?
     let onStatusChange: ((String?) -> Void)?
+    let onTechInfoUpdate: ((StreamTechInfo) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -759,14 +1144,22 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
             isMuted: isMuted,
             reloadToken: reloadToken,
             onTracksLoaded: onTracksLoaded,
-            onStatusChange: onStatusChange
+            onStatusChange: onStatusChange,
+            onTechInfoUpdate: onTechInfoUpdate
         )
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.setMuted(isMuted)
+        context.coordinator.setPaused(isPaused)
         context.coordinator.applySelectedTracks(audioID: selectedAudioTrackID, subtitleID: selectedSubtitleTrackID)
+
+        if let req = seekRequest, req.id != context.coordinator.lastSeekID {
+            context.coordinator.lastSeekID = req.id
+            context.coordinator.seekBy(seconds: req.deltaSeconds)
+        }
+
         if context.coordinator.currentURL != url || context.coordinator.currentReloadToken != reloadToken {
             context.coordinator.loadStream(
                 url: url,
@@ -777,7 +1170,8 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
                 isMuted: isMuted,
                 reloadToken: reloadToken,
                 onTracksLoaded: onTracksLoaded,
-                onStatusChange: onStatusChange
+                onStatusChange: onStatusChange,
+                onTechInfoUpdate: onTechInfoUpdate
             )
         }
     }
@@ -790,6 +1184,8 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
         let vlcPlayer = VLCMediaPlayer()
         var currentURL: URL?
         var currentReloadToken: UUID?
+        var lastSeekID: UUID?
+        private var lastPaused: Bool = false
         private var monitorTimer: Timer?
         private var stallElapsed: Int = 0
         private var tracksReported = false
@@ -804,6 +1200,25 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
             vlcPlayer.audio?.volume = muted ? 0 : 100
         }
 
+        func setPaused(_ paused: Bool) {
+            guard paused != lastPaused else { return }
+            lastPaused = paused
+            if paused {
+                vlcPlayer.pause()
+            } else {
+                vlcPlayer.play()
+            }
+        }
+
+        func seekBy(seconds: Double) {
+            let delta = Int32(seconds)
+            if delta < 0 {
+                vlcPlayer.jumpBackward(abs(delta))
+            } else if delta > 0 {
+                vlcPlayer.jumpForward(delta)
+            }
+        }
+
         func loadStream(
             url: URL,
             userAgent: String,
@@ -813,11 +1228,13 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
             isMuted: Bool,
             reloadToken: UUID,
             onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?,
-            onStatusChange: ((String?) -> Void)?
+            onStatusChange: ((String?) -> Void)?,
+            onTechInfoUpdate: ((StreamTechInfo) -> Void)?
         ) {
             monitorTimer?.invalidate()
             stallElapsed = 0
             tracksReported = false
+            lastPaused = false
             currentURL = url
             currentReloadToken = reloadToken
 
@@ -843,13 +1260,14 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
 
             monitorTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 guard let self else { return }
+                if self.lastPaused { return }
                 let state = self.vlcPlayer.state
                 if state == .playing {
                     self.stallElapsed = 0
                     DispatchQueue.main.async { onStatusChange?(nil) }
                     if !self.tracksReported {
                         self.tracksReported = true
-                        self.reportTracks(onTracksLoaded: onTracksLoaded)
+                        self.reportTracksAndInfo(onTracksLoaded: onTracksLoaded, onTechInfoUpdate: onTechInfoUpdate)
                     }
                 } else if state == .error || state == .ended || state == .buffering || state == .opening {
                     if autoReconnectSeconds > 0 {
@@ -865,7 +1283,10 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
             }
         }
 
-        private func reportTracks(onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?) {
+        private func reportTracksAndInfo(
+            onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?,
+            onTechInfoUpdate: ((StreamTechInfo) -> Void)?
+        ) {
             let aNames = (vlcPlayer.audioTrackNames as? [String]) ?? []
             let aIndexes = (vlcPlayer.audioTrackIndexes as? [NSNumber])?.map { $0.int32Value } ?? []
             let audioTracks = zip(aIndexes, aNames).filter { $0.0 >= 0 }.map { idx, name in
@@ -878,8 +1299,17 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
                 PlayerTrack(id: "vlc-s-\(idx)", index: idx, name: name)
             }
 
+            var info = StreamTechInfo()
+            let size = vlcPlayer.videoSize
+            if size.height >= 2000 { info.resolution = "4K" }
+            else if size.height >= 1000 { info.resolution = "FHD" }
+            else if size.height >= 700 { info.resolution = "HD" }
+            else if size.height > 0 { info.resolution = "SD" }
+            info.videoCodec = "VLC"
+
             DispatchQueue.main.async {
                 onTracksLoaded?(audioTracks, subTracks)
+                onTechInfoUpdate?(info)
             }
         }
 
@@ -1040,7 +1470,7 @@ struct MultiViewPlayerView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(FjordTheme.electricBlue.opacity(0.85), in: Capsule())
+                            .background(Color.white.opacity(0.22), in: Capsule())
                         }
                         .buttonStyle(.plain)
 

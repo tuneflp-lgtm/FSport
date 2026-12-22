@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var vpnMonitor = VPNMonitor.shared
+    @Environment(\.dismiss) private var dismiss
 
     @State private var showAddPlaylistSheet = false
     @State private var editingPlaylist: PlaylistConfig?
@@ -18,15 +18,9 @@ struct SettingsView: View {
     @State private var backupStatusMessage: String?
 
     var body: some View {
+        NavigationStack {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                FSportBrandHeader(vpnConnected: vpnMonitor.isConnected) {
-                    appState.isMultiViewPresented = true
-                }
-
-                Text("My Fjord")
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
 
                 // 1. Playlists & Providers
                 settingsCard(title: "Playlists & Providers", icon: "antenna.radiowaves.left.and.right") {
@@ -47,7 +41,7 @@ struct SettingsView: View {
                                     }
                                 ))
                                 .labelsHidden()
-                                .tint(FjordTheme.electricBlue)
+                                .tint(.white)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(playlist.name)
@@ -90,8 +84,8 @@ struct SettingsView: View {
                                 .font(.caption.bold())
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
-                                .background(FjordTheme.electricBlue, in: RoundedRectangle(cornerRadius: 12))
-                                .foregroundStyle(.white)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.black)
                         }
                         .buttonStyle(.plain)
 
@@ -227,25 +221,6 @@ struct SettingsView: View {
                     }
                 }
 
-                // 4. VPN Protection
-                settingsCard(title: "VPN Protection", icon: "lock.shield.fill") {
-                    HStack {
-                        Text("Current Status")
-                            .font(.subheadline)
-                        Spacer()
-                        Text(vpnMonitor.isConnected ? "Connected" : "Not Detected")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(vpnMonitor.isConnected ? FjordTheme.matchGreen : FjordTheme.amber)
-                    }
-
-                    Toggle("Block Streams Unless VPN Is Connected", isOn: $appState.vpnKillSwitchEnabled)
-                        .font(.subheadline)
-
-                    Text("Tip: In Apple Shortcuts → Automation, set \"When F Sport is Opened\" → \"Set VPN: Connect\" for automatic hands-free VPN.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
                 // 5. Sports Hub Settings
                 settingsCard(title: "Sports Hub", icon: "sportscourt.fill") {
                     Toggle("Hide Scores (Spoiler-Free)", isOn: $appState.hideScores)
@@ -316,8 +291,8 @@ struct SettingsView: View {
                                 .font(.caption.bold())
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
-                                .background(FjordTheme.electricBlue, in: RoundedRectangle(cornerRadius: 12))
-                                .foregroundStyle(.white)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.black)
                         }
                         .buttonStyle(.plain)
 
@@ -410,6 +385,15 @@ struct SettingsView: View {
             case .failure(let err):
                 backupStatusMessage = "Import failed: \(err.localizedDescription)"
             }
+        }
+        .navigationTitle("My Settings")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { dismiss() }
+                    .fontWeight(.bold)
+            }
+        }
         }
     }
 

@@ -49,6 +49,9 @@ final class AppState: ObservableObject {
     @Published private(set) var favoriteChannels: [Channel] = []
     @Published private(set) var recentChannels: [Channel] = []
     @Published private(set) var visibleCategories: [(name: String, count: Int, isPinned: Bool)] = []
+    @Published private(set) var visibleCategorySummaries: [CategorySummary] = []
+    @Published private(set) var discoverSportsChannels: [Channel] = []
+    @Published private(set) var discoverUHDChannels: [Channel] = []
     @Published private(set) var leagueNetworks: [Channel] = []
     @Published private(set) var matchedChannelsByEventID: [String: [Channel]] = [:]
     @Published private(set) var cleanNameCache: [String: String] = [:]
@@ -62,7 +65,7 @@ final class AppState: ObservableObject {
     private var matchTask: Task<Void, Never>?
 
     // MARK: - Language & Country Filtering
-    @Published var selectedRegions: Set<RegionFilter> = [] {
+    @Published var selectedRegions: Set<RegionFilter> = [.us, .uk, .ca, .english, .es] {
         didSet {
             saveCodable(Array(selectedRegions), key: "selectedRegions")
             scheduleFilterAndMatch()
@@ -108,9 +111,6 @@ final class AppState: ObservableObject {
     }
     @Published var proxyConfig: ProxyConfig = ProxyConfig() {
         didSet { saveCodable(proxyConfig, key: "proxyConfig") }
-    }
-    @Published var vpnKillSwitchEnabled: Bool = false {
-        didSet { UserDefaults.standard.set(vpnKillSwitchEnabled, forKey: "vpnKillSwitchEnabled") }
     }
     @Published var sleepTimer: SleepTimerOption = .off {
         didSet { configureSleepTimer() }
@@ -193,8 +193,11 @@ final class AppState: ObservableObject {
     @Published var activeEvent: SportEvent?
     @Published var activeEventFeeds: [Channel] = []
     @Published var isPlayerExpanded: Bool = false
+    @Published var isInAppPiP: Bool = false
     @Published var isMultiViewPresented: Bool = false
-    @Published var vpnBlockedAlertVisible: Bool = false
+    @Published var isSettingsPresented: Bool = false
+    @Published var toastMessage: String? = nil
+    private var toastTask: Task<Void, Never>?
 
     private var sleepTask: Task<Void, Never>?
 
@@ -301,10 +304,13 @@ final class AppState: ObservableObject {
         let prioritizeQ = qualityPriorityEnabled
 
         filterTask = Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [Channel], [(name: String, count: Int, isPinned: Bool)], [Channel]) in
+            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [Channel], [(name: String, count: Int, isPinned: Bool)], [CategorySummary], [Channel], [Channel], [Channel]) in
                 var filteredIdx: [IndexedChannel] = []
                 filteredIdx.reserveCapacity(allIndexed.count)
                 var counts: [String: Int] = [:]
+                var previewLogos: [String: [URL]] = [:]
+                var sportsDisc: [Channel] = []
+                var uhdDisc: [Channel] = []
 
                 for item in allIndexed {
                     let group = item.channel.group
@@ -316,6 +322,19 @@ final class AppState: ObservableObject {
                     }
                     filteredIdx.append(item)
                     counts[group, default: 0] += 1
+                    if let logo = item.channel.logoURL {
+                        var arr = previewLogos[group] ?? []
+                        if arr.count < 4 && !arr.contains(logo) {
+                            arr.append(logo)
+                            previewLogos[group] = arr
+                        }
+                    }
+                    if item.isSportsOrEvent && sportsDisc.count < 90 {
+                        sportsDisc.append(item.channel)
+                    }
+                    if item.qualityBadges.contains("4K") && uhdDisc.count < 90 {
+                        uhdDisc.append(item.channel)
+                    }
                 }
 
                 let rawFiltered = filteredIdx.map { $0.channel }
@@ -336,15 +355,27 @@ final class AppState: ObservableObject {
                     }
                 }
 
+                let summaries = sortedCats.map { item in
+                    CategorySummary(
+                        name: item.name,
+                        count: item.count,
+                        isPinned: item.isPinned,
+                        previewLogoURLs: previewLogos[item.name] ?? []
+                    )
+                }
+
                 let networks = ChannelMatcher.detectLeagueNetworks(from: filteredIdx, prioritizeQuality: prioritizeQ)
-                return (filteredIdx, rawFiltered, sortedCats, networks)
+                return (filteredIdx, rawFiltered, sortedCats, summaries, networks, sportsDisc, uhdDisc)
             }.value
 
             guard !Task.isCancelled else { return }
             self.indexedFilteredChannels = result.0
             self.filteredChannels = result.1
             self.visibleCategories = result.2
-            self.leagueNetworks = result.3
+            self.visibleCategorySummaries = result.3
+            self.leagueNetworks = result.4
+            self.discoverSportsChannels = result.5
+            self.discoverUHDChannels = result.6
             self.rebuildQuickLists()
             self.scheduleEventMatching()
         }
@@ -446,11 +477,6 @@ final class AppState: ObservableObject {
     }
 
     func play(_ channel: Channel, expand: Bool = true, forEvent event: SportEvent? = nil) {
-        VPNMonitor.shared.refresh()
-        if vpnKillSwitchEnabled && !VPNMonitor.shared.isConnected {
-            vpnBlockedAlertVisible = true
-            return
-        }
         activeChannel = channel
         if let event {
             activeEvent = event
@@ -464,15 +490,11 @@ final class AppState: ObservableObject {
             activeEventFeeds = []
         }
         recordRecent(channel)
+        isInAppPiP = false
         isPlayerExpanded = expand
     }
 
     func openInMultiView(secondary channel: Channel) {
-        VPNMonitor.shared.refresh()
-        if vpnKillSwitchEnabled && !VPNMonitor.shared.isConnected {
-            vpnBlockedAlertVisible = true
-            return
-        }
         if activeChannel == nil {
             activeChannel = channel
         } else if secondaryChannel == nil {
@@ -494,19 +516,44 @@ final class AppState: ObservableObject {
         }
     }
 
+
+    // MARK: - Floating Toast Feedback
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            toastMessage = message
+        }
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    self.toastMessage = nil
+                }
+            }
+        }
+    }
+
     func toggleFavorite(_ channel: Channel) {
+        HapticsManager.light()
         if favoriteChannelIDs.contains(channel.id) {
             favoriteChannelIDs.remove(channel.id)
+            showToast("Removed from Library")
         } else {
             favoriteChannelIDs.insert(channel.id)
+            showToast("Saved to Library")
         }
     }
 
     func togglePinCategory(_ category: String) {
+        HapticsManager.light()
         if pinnedCategories.contains(category) {
             pinnedCategories.remove(category)
+            showToast("Unpinned group")
         } else {
             pinnedCategories.insert(category)
+            showToast("Pinned group to top")
         }
     }
 
@@ -557,13 +604,16 @@ final class AppState: ObservableObject {
     }
 
     func toggleKickoffAlert(for event: SportEvent) async {
+        HapticsManager.light()
         if scheduledAlertEventIDs.contains(event.id) {
             NotificationManager.shared.cancelKickoffAlert(eventID: event.id)
             scheduledAlertEventIDs.remove(event.id)
+            showToast("Kickoff reminder removed")
         } else {
             let ok = await NotificationManager.shared.scheduleKickoffAlert(for: event)
             if ok {
                 scheduledAlertEventIDs.insert(event.id)
+                showToast("Reminder set (10m before kickoff)")
             }
         }
     }
@@ -709,6 +759,7 @@ final class AppState: ObservableObject {
                 self.secondaryChannel = nil
                 self.multiViewChannels = [nil, nil, nil, nil]
                 self.isPlayerExpanded = false
+                self.isInAppPiP = false
                 self.isMultiViewPresented = false
                 self.sleepTimer = .off
             }
@@ -738,7 +789,6 @@ final class AppState: ObservableObject {
             keepScreenAwake: keepScreenAwake,
             externalPlayer: externalPlayer,
             proxyConfig: proxyConfig,
-            vpnKillSwitchEnabled: vpnKillSwitchEnabled,
             qualityPriorityEnabled: qualityPriorityEnabled,
             scoreRefreshInterval: scoreRefreshInterval,
             playlistRefreshInterval: playlistRefreshInterval,
@@ -772,7 +822,6 @@ final class AppState: ObservableObject {
         keepScreenAwake = payload.keepScreenAwake
         externalPlayer = payload.externalPlayer
         proxyConfig = payload.proxyConfig
-        vpnKillSwitchEnabled = payload.vpnKillSwitchEnabled
         qualityPriorityEnabled = payload.qualityPriorityEnabled
         scoreRefreshInterval = payload.scoreRefreshInterval
         playlistRefreshInterval = payload.playlistRefreshInterval
@@ -804,7 +853,11 @@ final class AppState: ObservableObject {
         if let sortRaw = ud.string(forKey: "categorySortMode"), let mode = CategorySortMode(rawValue: sortRaw) {
             categorySortMode = mode
         }
-        if let regions = loadCodable([RegionFilter].self, key: "selectedRegions") { selectedRegions = Set(regions) }
+        if let regions = loadCodable([RegionFilter].self, key: "selectedRegions") {
+            selectedRegions = Set(regions)
+        } else {
+            selectedRegions = [.us, .uk, .ca, .english, .es]
+        }
         if ud.object(forKey: "keepUnlabeledAndSports") != nil { keepUnlabeledAndSports = ud.bool(forKey: "keepUnlabeledAndSports") }
         if ud.object(forKey: "cleanChannelNames") != nil { cleanChannelNames = ud.bool(forKey: "cleanChannelNames") }
 
@@ -817,7 +870,6 @@ final class AppState: ObservableObject {
         if ud.object(forKey: "keepScreenAwake") != nil { keepScreenAwake = ud.bool(forKey: "keepScreenAwake") }
         if let extRaw = ud.string(forKey: "externalPlayer"), let ext = ExternalPlayerApp(rawValue: extRaw) { externalPlayer = ext }
         if let proxy = loadCodable(ProxyConfig.self, key: "proxyConfig") { proxyConfig = proxy }
-        vpnKillSwitchEnabled = ud.bool(forKey: "vpnKillSwitchEnabled")
 
         if ud.object(forKey: "playlistRefreshInterval") != nil, let pri = PlaylistRefreshInterval(rawValue: ud.integer(forKey: "playlistRefreshInterval")) {
             playlistRefreshInterval = pri
