@@ -183,6 +183,7 @@ final class NotificationManager {
 // MARK: - External Player Handoff
 
 enum ExternalPlayerLauncher {
+    @MainActor
     static func open(channel: Channel, in player: ExternalPlayerApp) {
         #if os(iOS)
         let raw = channel.streamURL.absoluteString

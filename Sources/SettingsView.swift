@@ -564,13 +564,13 @@ struct LeaguesManagerSheet: View {
                             let isHidden = appState.hiddenLeagues.contains(league)
                             HStack {
                                 Text(league.displayName)
-                                    .foregroundStyle(isHidden ? .secondary : .white)
+                                    .foregroundStyle(isHidden ? Color.secondary : Color.white)
                                 Spacer()
                                 Button {
                                     appState.toggleFavoriteLeague(league)
                                 } label: {
                                     Image(systemName: isFav ? "star.fill" : "star")
-                                        .foregroundStyle(isFav ? FjordTheme.iceCyan : .secondary)
+                                        .foregroundStyle(isFav ? FjordTheme.iceCyan : Color.secondary)
                                 }
                                 .buttonStyle(.plain)
 
@@ -578,7 +578,7 @@ struct LeaguesManagerSheet: View {
                                     appState.toggleHiddenLeague(league)
                                 } label: {
                                     Image(systemName: isHidden ? "eye.slash.fill" : "eye")
-                                        .foregroundStyle(isHidden ? FjordTheme.amber : .secondary)
+                                        .foregroundStyle(isHidden ? FjordTheme.amber : Color.secondary)
                                 }
                                 .buttonStyle(.plain)
                             }

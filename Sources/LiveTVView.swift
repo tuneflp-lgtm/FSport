@@ -124,7 +124,7 @@ struct LiveTVView: View {
                         }
                         .padding(10)
                         .background(
-                            LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
+                            LinearGradient(colors: [Color.clear, Color.black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
                         )
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -240,7 +240,7 @@ struct ChannelRowCard: View {
                 image.resizable().scaledToFit()
             } placeholder: {
                 Image(systemName: "tv")
-                    .foregroundStyle(isPlaying ? FjordTheme.iceCyan : .secondary)
+                    .foregroundStyle(isPlaying ? FjordTheme.iceCyan : Color.secondary)
             }
             .frame(width: 42, height: 42)
             .padding(4)
@@ -279,7 +279,7 @@ struct ChannelRowCard: View {
 
             Button(action: onToggleFavorite) {
                 Image(systemName: isFavorite ? "star.fill" : "star")
-                    .foregroundStyle(isFavorite ? FjordTheme.iceCyan : .secondary)
+                    .foregroundStyle(isFavorite ? FjordTheme.iceCyan : Color.secondary)
             }
             .buttonStyle(.plain)
         }
@@ -369,7 +369,7 @@ struct CategoryDrawerView: View {
                 }
                 Text(title)
                     .font(.subheadline.weight(active ? .bold : .medium))
-                    .foregroundStyle(active ? FjordTheme.iceCyan : .white)
+                    .foregroundStyle(active ? FjordTheme.iceCyan : Color.white)
                     .lineLimit(1)
                 Spacer()
                 Text("\(count)")

@@ -49,7 +49,7 @@ struct SportsHubView: View {
                     } label: {
                         Label(appState.hideScores ? "Scores Hidden" : "Hide Scores", systemImage: appState.hideScores ? "eye.slash.fill" : "eye.fill")
                             .font(.caption.bold())
-                            .foregroundStyle(appState.hideScores ? FjordTheme.iceCyan : .white)
+                            .foregroundStyle(appState.hideScores ? FjordTheme.iceCyan : Color.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(FjordTheme.cardElevated, in: Capsule())
@@ -122,7 +122,7 @@ struct SportsHubView: View {
                                         .padding(.vertical, 6)
                                         .background(active ? FjordTheme.electricBlue.opacity(0.25) : FjordTheme.card, in: Capsule())
                                         .overlay(Capsule().stroke(active ? FjordTheme.electricBlue : FjordTheme.border, lineWidth: 1))
-                                        .foregroundStyle(active ? FjordTheme.iceCyan : .secondary)
+                                        .foregroundStyle(active ? FjordTheme.iceCyan : Color.secondary)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -165,7 +165,7 @@ struct SportsHubView: View {
                                         if appState.favoriteLeagues.contains(league) {
                                             Image(systemName: "star.fill")
                                                 .font(.system(size: 9))
-                                                .foregroundStyle(active ? .white : FjordTheme.iceCyan)
+                                                .foregroundStyle(active ? Color.white : FjordTheme.iceCyan)
                                         }
                                         Text(league.displayName)
                                     }
@@ -174,7 +174,7 @@ struct SportsHubView: View {
                                     .padding(.vertical, 7)
                                     .background(active ? FjordTheme.electricBlue : FjordTheme.card, in: Capsule())
                                     .overlay(Capsule().stroke(active ? FjordTheme.iceCyan : FjordTheme.border, lineWidth: 1))
-                                    .foregroundStyle(active ? .white : .primary)
+                                    .foregroundStyle(active ? Color.white : Color.primary)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -302,7 +302,7 @@ struct SportsHubView: View {
                             HStack(spacing: 4) {
                                 Text("\(entry.rank)")
                                     .font(.caption.monospacedDigit().bold())
-                                    .foregroundStyle(entry.rank <= 4 ? FjordTheme.iceCyan : .secondary)
+                                    .foregroundStyle(entry.rank <= 4 ? FjordTheme.iceCyan : Color.secondary)
                                     .frame(width: 24, alignment: .leading)
 
                                 HStack(spacing: 6) {
@@ -419,7 +419,7 @@ struct CompactMatchCard: View {
                     Button(action: onToggleAlert) {
                         Image(systemName: hasAlert ? "bell.fill" : "bell")
                             .font(.caption)
-                            .foregroundStyle(hasAlert ? FjordTheme.iceCyan : .secondary)
+                            .foregroundStyle(hasAlert ? FjordTheme.iceCyan : Color.secondary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -430,7 +430,7 @@ struct CompactMatchCard: View {
                         .frame(width: 6, height: 6)
                     Text("\(matchedChannels.count) feed\(matchedChannels.count == 1 ? "" : "s")")
                         .font(.caption2.bold())
-                        .foregroundStyle(matchedChannels.isEmpty ? .secondary : FjordTheme.matchGreen)
+                        .foregroundStyle(matchedChannels.isEmpty ? Color.secondary : FjordTheme.matchGreen)
                 }
             }
 
@@ -487,7 +487,7 @@ struct CompactMatchCard: View {
 
             Text(hideScores ? "—" : score)
                 .font(.title3.monospacedDigit().bold())
-                .foregroundStyle(hideScores ? .secondary : .white)
+                .foregroundStyle(hideScores ? Color.secondary : Color.white)
         }
     }
 }
@@ -551,7 +551,7 @@ struct EventChannelsSheet: View {
 
                 Section("Fix Channel (Pin Override)") {
                     TextField("Search playlist...", text: $searchText)
-                    ForEach(allFiltered.prefix(25)) { channel in
+                    ForEach(Array(allFiltered.prefix(25))) { channel in
                         Button {
                             appState.setManualOverride(eventID: event.id, channelID: channel.id)
                             appState.play(channel)

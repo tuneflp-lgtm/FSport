@@ -112,7 +112,7 @@ struct ContentView: View {
                                     lineWidth: 1
                                 )
                             )
-                            .foregroundStyle(active ? FjordTheme.iceCyan : .white.opacity(0.65))
+                            .foregroundStyle(active ? FjordTheme.iceCyan : Color.white.opacity(0.65))
                         }
                         .buttonStyle(.plain)
                     }

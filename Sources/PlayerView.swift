@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVKit
 import AVFoundation
 #if canImport(MobileVLCKit)
@@ -75,7 +76,7 @@ struct PlayerView: View {
                             HStack(spacing: 6) {
                                 Text(channel.group)
                                     .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.75))
+                                    .foregroundStyle(Color.white.opacity(0.75))
                                 if let statusMessage {
                                     Text("• \(statusMessage)")
                                         .font(.caption2.bold())
@@ -159,7 +160,7 @@ struct PlayerView: View {
                     }
                     .padding()
                     .background(
-                        LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: [Color.black.opacity(0.75), Color.clear], startPoint: .top, endPoint: .bottom)
                     )
 
                     Spacer()
@@ -585,7 +586,8 @@ struct VLCPlayerRepresentable: UIViewRepresentable {
             currentReloadToken = reloadToken
 
             vlcPlayer.stop()
-            let media = VLCMedia(url: url)
+            let optionalMedia: VLCMedia? = VLCMedia(url: url)
+            guard let media = optionalMedia else { return }
             media.addOption(":network-caching=\(bufferMilliseconds)")
             media.addOption(":live-caching=\(bufferMilliseconds)")
             media.addOption(":http-reconnect=true")
@@ -822,11 +824,11 @@ struct MultiViewPlayerView: View {
         }
         .sheet(isPresented: Binding(get: { pickerSlot != nil }, set: { if !$0 { pickerSlot = nil } })) {
             NavigationStack {
-                List(appState.filteredChannels.filter {
+                List(Array(appState.filteredChannels.filter {
                     searchText.isEmpty ||
                     $0.name.localizedCaseInsensitiveContains(searchText) ||
                     $0.group.localizedCaseInsensitiveContains(searchText)
-                }.prefix(80)) { channel in
+                }.prefix(80))) { channel in
                     Button {
                         if pickerSlot == 1 {
                             appState.activeChannel = channel
@@ -890,7 +892,7 @@ struct MultiViewPlayerView: View {
                 HStack(spacing: 6) {
                     Image(systemName: isFocused ? "speaker.wave.2.fill" : "speaker.slash.fill")
                         .font(.caption2)
-                        .foregroundStyle(isFocused ? FjordTheme.iceCyan : .secondary)
+                        .foregroundStyle(isFocused ? FjordTheme.iceCyan : Color.secondary)
                     Text(channel?.displayName(clean: appState.cleanChannelNames) ?? "Screen \(slot)")
                         .font(.caption.bold())
                         .foregroundStyle(.white)
