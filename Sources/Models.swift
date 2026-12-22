@@ -8,6 +8,18 @@ enum PlaylistSourceType: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum XtreamStreamFormat: String, Codable, CaseIterable, Identifiable {
+    case hls = "m3u8"
+    case mpegTS = "ts"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .hls: return "HLS (.m3u8)"
+        case .mpegTS: return "MPEG-TS (.ts)"
+        }
+    }
+}
+
 struct PlaylistConfig: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var name: String
@@ -16,6 +28,51 @@ struct PlaylistConfig: Codable, Identifiable, Equatable {
     var username: String = ""
     var password: String = ""
     var epgURL: String = ""
+    var isEnabled: Bool = true
+    var userAgent: String = ""
+    var xtreamFormat: XtreamStreamFormat = .hls
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, type, serverURL, username, password, epgURL, isEnabled, userAgent, xtreamFormat
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        type: PlaylistSourceType,
+        serverURL: String,
+        username: String = "",
+        password: String = "",
+        epgURL: String = "",
+        isEnabled: Bool = true,
+        userAgent: String = "",
+        xtreamFormat: XtreamStreamFormat = .hls
+    ) {
+        self.id = id
+        self.name = name
+        self.type = type
+        self.serverURL = serverURL
+        self.username = username
+        self.password = password
+        self.epgURL = epgURL
+        self.isEnabled = isEnabled
+        self.userAgent = userAgent
+        self.xtreamFormat = xtreamFormat
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        type = try c.decode(PlaylistSourceType.self, forKey: .type)
+        serverURL = try c.decode(String.self, forKey: .serverURL)
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
+        epgURL = try c.decodeIfPresent(String.self, forKey: .epgURL) ?? ""
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent) ?? ""
+        xtreamFormat = try c.decodeIfPresent(XtreamStreamFormat.self, forKey: .xtreamFormat) ?? .hls
+    }
 }
 
 struct Channel: Identifiable, Hashable, Codable {
@@ -26,10 +83,40 @@ struct Channel: Identifiable, Hashable, Codable {
     let group: String
     let epgID: String?
     var nowPlaying: String?
+    var userAgent: String?
+
+    init(
+        id: String,
+        name: String,
+        streamURL: URL,
+        logoURL: URL?,
+        group: String,
+        epgID: String?,
+        nowPlaying: String?,
+        userAgent: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.streamURL = streamURL
+        self.logoURL = logoURL
+        self.group = group
+        self.epgID = epgID
+        self.nowPlaying = nowPlaying
+        self.userAgent = userAgent
+    }
+
+    func displayName(clean: Bool) -> String {
+        clean ? ChannelNameCleaner.cleanedName(name) : name
+    }
+
+    var qualityBadges: [String] {
+        ChannelNameCleaner.qualityBadges(for: name)
+    }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
+
     static func == (lhs: Channel, rhs: Channel) -> Bool {
         lhs.id == rhs.id
     }
@@ -44,12 +131,239 @@ struct EPGProgram: Identifiable, Codable {
     let end: Date
 }
 
+// MARK: - Settings & Playback Models
+
+enum PlayerEngine: String, Codable, CaseIterable, Identifiable {
+    case auto = "Auto (Smart)"
+    case avplayer = "AVPlayer (Native)"
+    case vlc = "VLCKit (Level 2)"
+    var id: String { rawValue }
+}
+
+enum BufferPreset: Int, Codable, CaseIterable, Identifiable {
+    case auto = 0
+    case fast = 3
+    case balanced = 10
+    case antiFreeze = 20
+    case max = 30
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Auto (0s)"
+        case .fast: return "Fast Start (3s)"
+        case .balanced: return "Balanced (10s)"
+        case .antiFreeze: return "Anti-Freeze (20s)"
+        case .max: return "Max (30s)"
+        }
+    }
+
+    var vlcMilliseconds: Int {
+        switch self {
+        case .auto: return 1500
+        case .fast: return 3000
+        case .balanced: return 10000
+        case .antiFreeze: return 20000
+        case .max: return 30000
+        }
+    }
+}
+
+enum VideoAspectMode: String, Codable, CaseIterable, Identifiable {
+    case fit = "Fit"
+    case fill = "Fill"
+    case wide16x9 = "16:9"
+    var id: String { rawValue }
+}
+
+enum ExternalPlayerApp: String, Codable, CaseIterable, Identifiable {
+    case vlc = "VLC"
+    case outplayer = "Outplayer"
+    case infuse = "Infuse"
+    var id: String { rawValue }
+}
+
+enum PlaylistRefreshInterval: Int, Codable, CaseIterable, Identifiable {
+    case manual = 0
+    case hours6 = 6
+    case hours12 = 12
+    case hours24 = 24
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .manual: return "Manual Only"
+        case .hours6: return "Every 6 Hours"
+        case .hours12: return "Every 12 Hours"
+        case .hours24: return "Every 24 Hours"
+        }
+    }
+}
+
+enum ScoreRefreshInterval: Int, Codable, CaseIterable, Identifiable {
+    case manual = 0
+    case seconds30 = 30
+    case seconds60 = 60
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .manual: return "Manual"
+        case .seconds30: return "Every 30s"
+        case .seconds60: return "Every 60s"
+        }
+    }
+}
+
+enum SleepTimerOption: Int, Codable, CaseIterable, Identifiable {
+    case off = 0
+    case min30 = 30
+    case min60 = 60
+    case min90 = 90
+
+    var id: Int { rawValue }
+    var label: String {
+        self == .off ? "Off" : "\(rawValue) min"
+    }
+}
+
+enum CategorySortMode: String, Codable, CaseIterable, Identifiable {
+    case pinnedFirst = "Pinned First"
+    case alphabetical = "A–Z"
+    case channelCount = "Most Channels"
+    var id: String { rawValue }
+}
+
+struct ProxyConfig: Codable, Equatable {
+    var isEnabled: Bool = false
+    var host: String = ""
+    var port: String = ""
+    var username: String = ""
+    var password: String = ""
+
+    var formattedURL: String? {
+        guard isEnabled, !host.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        let cleanHost = host.trimmingCharacters(in: .whitespaces)
+        let cleanPort = port.trimmingCharacters(in: .whitespaces)
+        let auth: String
+        if !username.isEmpty {
+            auth = "\(username):\(password)@"
+        } else {
+            auth = ""
+        }
+        let portPart = cleanPort.isEmpty ? "" : ":\(cleanPort)"
+        return "http://\(auth)\(cleanHost)\(portPart)"
+    }
+}
+
+enum RegionFilter: String, Codable, CaseIterable, Identifiable, Hashable {
+    case us = "United States"
+    case uk = "United Kingdom"
+    case ca = "Canada"
+    case english = "International / English"
+    case es = "Spain"
+    case mx = "Mexico / LatAm"
+    case fr = "France"
+    case de = "Germany"
+    case it = "Italy"
+    case pt = "Portugal"
+    case br = "Brazil"
+    case nl = "Netherlands"
+    case ar = "Arabic"
+    case nordic = "Nordic (NO/SE/DK)"
+
+    var id: String { rawValue }
+
+    var flag: String {
+        switch self {
+        case .us: return "🇺🇸"
+        case .uk: return "🇬🇧"
+        case .ca: return "🇨🇦"
+        case .english: return "🌐"
+        case .es: return "🇪🇸"
+        case .mx: return "🇲🇽"
+        case .fr: return "🇫🇷"
+        case .de: return "🇩🇪"
+        case .it: return "🇮🇹"
+        case .pt: return "🇵🇹"
+        case .br: return "🇧🇷"
+        case .nl: return "🇳🇱"
+        case .ar: return "🇸🇦"
+        case .nordic: return "🇳🇴"
+        }
+    }
+
+    var matchPatterns: [String] {
+        switch self {
+        case .us: return [" US ", "US|", "US:", "USA", "UNITED STATES", "|US|", "[US]"]
+        case .uk: return [" UK ", "UK|", "UK:", "UNITED KINGDOM", "GB|", "GB:", "[UK]"]
+        case .ca: return [" CA ", "CA|", "CA:", "CANADA", "CAN|", "[CA]"]
+        case .english: return [" EN ", "EN|", "EN:", "ENG|", "ENGLISH", "INTL", "WORLD"]
+        case .es: return [" ES ", "ES|", "ES:", "SPAIN", "ESP", "SPANISH"]
+        case .mx: return [" MX ", "MX|", "MX:", "MEXICO", "LATINO", "LATAM"]
+        case .fr: return [" FR ", "FR|", "FR:", "FRANCE", "FRENCH"]
+        case .de: return [" DE ", "DE|", "DE:", "GERMANY", "GER|", "DEUTSCH"]
+        case .it: return [" IT ", "IT|", "IT:", "ITALY", "ITA|"]
+        case .pt: return [" PT ", "PT|", "PT:", "PORTUGAL"]
+        case .br: return [" BR ", "BR|", "BR:", "BRAZIL", "BRASIL"]
+        case .nl: return [" NL ", "NL|", "NL:", "NETHERLANDS", "DUTCH"]
+        case .ar: return [" AR ", "AR|", "AR:", "ARABIC", "BEIN AR", "MENA"]
+        case .nordic: return [" NO|", " NO:", " SE|", " SE:", " DK|", " DK:", "NORDIC", "NORWAY", "SWEDEN", "DENMARK"]
+        }
+    }
+}
+
+struct PlayerTrack: Identifiable, Hashable {
+    let id: String
+    let index: Int32
+    let name: String
+}
+
+struct AppBackupPayload: Codable {
+    var version: Int = 2
+    var exportedAt: Date = Date()
+    var playlists: [PlaylistConfig]
+    var favoriteChannelIDs: [String]
+    var pinnedTeams: [String]
+    var manualChannelOverrides: [String: String]
+    var hideScores: Bool
+    var selectedRegions: [RegionFilter]
+    var keepUnlabeledAndSports: Bool
+    var pinnedCategories: [String]
+    var hiddenCategories: [String]
+    var cleanChannelNames: Bool
+    var defaultEngine: PlayerEngine
+    var bufferPreset: BufferPreset
+    var minimizeStalling: Bool
+    var bufferWhilePaused: Bool
+    var autoReconnectSeconds: Int
+    var defaultAspectMode: VideoAspectMode
+    var keepScreenAwake: Bool
+    var externalPlayer: ExternalPlayerApp
+    var proxyConfig: ProxyConfig
+    var vpnKillSwitchEnabled: Bool
+    var qualityPriorityEnabled: Bool
+    var scoreRefreshInterval: ScoreRefreshInterval
+    var playlistRefreshInterval: PlaylistRefreshInterval
+    var defaultSportCategory: String
+    var favoriteLeagues: [SportLeague]
+    var hiddenLeagues: [SportLeague]
+}
+
 // MARK: - Sports Hub Models
 
-enum SportCategory: String, CaseIterable, Identifiable {
+enum SportCategory: String, CaseIterable, Identifiable, Codable {
     case soccer = "Soccer"
     case usSports = "US Sports"
     case combatAndOther = "Other Sports"
+    var id: String { rawValue }
+}
+
+enum SportsSubTab: String, CaseIterable, Identifiable {
+    case mySports = "My Sports"
+    case allEvents = "All Events"
+    case tables = "Tables"
+    case networks = "League Networks"
     var id: String { rawValue }
 }
 
@@ -254,4 +568,23 @@ struct SportEvent: Identifiable, Hashable {
     }
 
     var isLive: Bool { state == .in }
+}
+
+struct StandingEntry: Identifiable, Hashable {
+    let id: String
+    let rank: Int
+    let teamName: String
+    let teamLogo: URL?
+    let played: String
+    let wins: String
+    let drawsOrTies: String
+    let losses: String
+    let diff: String
+    let pointsOrPct: String
+}
+
+struct StandingGroup: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let entries: [StandingEntry]
 }

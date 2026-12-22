@@ -4,17 +4,53 @@ final class PlaylistService {
     static let shared = PlaylistService()
     private init() {}
 
+    private var cacheURL: URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return dir.appendingPathComponent("fjordsports_channels_cache.json")
+    }
+
+    func saveCachedChannels(_ channels: [Channel]) {
+        Task.detached(priority: .utility) { [cacheURL] in
+            if let data = try? JSONEncoder().encode(channels) {
+                try? data.write(to: cacheURL, options: .atomic)
+            }
+        }
+    }
+
+    func loadCachedChannels() -> [Channel] {
+        guard let data = try? Data(contentsOf: cacheURL),
+              let channels = try? JSONDecoder().decode([Channel].self, from: data) else {
+            return []
+        }
+        return channels
+    }
+
+    func clearCache() {
+        try? FileManager.default.removeItem(at: cacheURL)
+    }
+
+    private func makeRequest(url: URL, userAgent: String) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35)
+        let ua = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        return req
+    }
+
     func fetchChannels(for config: PlaylistConfig) async throws -> [Channel] {
+        let ua = config.userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
         switch config.type {
         case .m3u:
             guard let url = URL(string: config.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 throw URLError(.badURL)
             }
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await URLSession.shared.data(for: makeRequest(url: url, userAgent: ua))
             guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
                 return []
             }
-            return parseM3U(text)
+            return parseM3U(text, userAgent: ua.isEmpty ? nil : ua)
 
         case .xtream:
             return try await fetchXtreamLiveChannels(config: config)
@@ -22,7 +58,7 @@ final class PlaylistService {
     }
 
     // MARK: - M3U / M3U8 Parser
-    func parseM3U(_ content: String) -> [Channel] {
+    func parseM3U(_ content: String, userAgent: String? = nil) -> [Channel] {
         var channels: [Channel] = []
         let lines = content.components(separatedBy: .newlines)
 
@@ -56,7 +92,8 @@ final class PlaylistService {
                         logoURL: currentLogo,
                         group: currentGroup.isEmpty ? "Uncategorized" : currentGroup,
                         epgID: currentTvgID,
-                        nowPlaying: nil
+                        nowPlaying: nil,
+                        userAgent: userAgent
                     )
                 )
                 currentName = nil
@@ -94,6 +131,7 @@ final class PlaylistService {
     private func fetchXtreamLiveChannels(config: PlaylistConfig) async throws -> [Channel] {
         var base = config.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if base.hasSuffix("/") { base.removeLast() }
+        let ua = config.userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let user = config.username.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.username
         let pass = config.password.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.password
@@ -103,8 +141,8 @@ final class PlaylistService {
             throw URLError(.badURL)
         }
 
-        async let catData = URLSession.shared.data(from: catURL)
-        async let streamData = URLSession.shared.data(from: streamsURL)
+        async let catData = URLSession.shared.data(for: makeRequest(url: catURL, userAgent: ua))
+        async let streamData = URLSession.shared.data(for: makeRequest(url: streamsURL, userAgent: ua))
 
         let (cBytes, _) = try await catData
         let (sBytes, _) = try await streamData
@@ -113,19 +151,22 @@ final class PlaylistService {
         let categoryMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.category_id, $0.category_name) })
         let streams = try JSONDecoder().decode([XtreamStream].self, from: sBytes)
 
+        let ext = config.xtreamFormat.rawValue
+
         return streams.compactMap { stream in
-            guard let url = URL(string: "\(base)/live/\(user)/\(pass)/\(stream.stream_id).m3u8") else { return nil }
+            guard let url = URL(string: "\(base)/live/\(user)/\(pass)/\(stream.stream_id).\(ext)") else { return nil }
             let groupName = stream.category_id.flatMap { categoryMap[$0] } ?? "Live TV"
             let logoURL = stream.stream_icon.flatMap { $0.isEmpty ? nil : URL(string: $0) }
 
             return Channel(
-                id: "xtream-\(stream.stream_id)",
+                id: "xtream-\(config.id.uuidString)-\(stream.stream_id)",
                 name: stream.name,
                 streamURL: url,
                 logoURL: logoURL,
                 group: groupName,
                 epgID: stream.epg_channel_id,
-                nowPlaying: nil
+                nowPlaying: nil,
+                userAgent: ua.isEmpty ? nil : ua
             )
         }
     }

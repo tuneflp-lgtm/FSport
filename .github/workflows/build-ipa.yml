@@ -17,19 +17,60 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Prepare App Icon if uploaded to repo root
+        run: |
+          ICON_SRC=""
+          for f in AppIcon.png AppIcon.jpg AppIcon.jpeg appicon.png appicon.jpg appicon.jpeg; do
+            if [ -f "$f" ]; then
+              ICON_SRC="$f"
+              break
+            fi
+          done
+          if [ -n "$ICON_SRC" ]; then
+            echo "Found icon: $ICON_SRC — converting to 1024x1024 PNG"
+            mkdir -p Resources/Assets.xcassets/AppIcon.appiconset
+            sips -s format png -z 1024 1024 "$ICON_SRC" --out Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+            cat << 'ICONJSON' > Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+          {
+            "images" : [
+              {
+                "filename" : "AppIcon.png",
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          ICONJSON
+          fi
+
       - name: Install XcodeGen
         run: brew install xcodegen
+
+      - name: Ensure CocoaPods is installed
+        run: |
+          if ! command -v pod &> /dev/null; then
+            brew install cocoapods
+          fi
 
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Install MobileVLCKit via CocoaPods
+        run: pod install --repo-update
+
       - name: Build unsigned iOS app
         run: |
           xcodebuild \
-            -project FjordSports.xcodeproj \
+            -workspace FjordSports.xcworkspace \
             -scheme FjordSports-iOS \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build/ios \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -74,6 +115,6 @@ jobs:
           gh release create "build-${{ github.run_number }}" "${files[@]}" \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
-            --title "FjordSports Build #${{ github.run_number }}" \
-            --notes "Unsigned IPA build from commit ${{ github.sha }}." \
+            --title "F Sport Build #${{ github.run_number }}" \
+            --notes "Unsigned Level 2 (AVPlayer + MobileVLCKit) IPA build from commit ${{ github.sha }}." \
             --latest
