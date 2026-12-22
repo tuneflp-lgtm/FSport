@@ -84,6 +84,7 @@ struct Channel: Identifiable, Hashable, Codable {
     let epgID: String?
     var nowPlaying: String?
     var userAgent: String?
+    var playlistID: String?
 
     init(
         id: String,
@@ -93,7 +94,8 @@ struct Channel: Identifiable, Hashable, Codable {
         group: String,
         epgID: String?,
         nowPlaying: String?,
-        userAgent: String? = nil
+        userAgent: String? = nil,
+        playlistID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -103,6 +105,7 @@ struct Channel: Identifiable, Hashable, Codable {
         self.epgID = epgID
         self.nowPlaying = nowPlaying
         self.userAgent = userAgent
+        self.playlistID = playlistID
     }
 
     func displayName(clean: Bool) -> String {
@@ -320,7 +323,7 @@ struct PlayerTrack: Identifiable, Hashable {
 }
 
 struct AppBackupPayload: Codable {
-    var version: Int = 6
+    var version: Int = 7
     var exportedAt: Date = Date()
     var playlists: [PlaylistConfig]
     var favoriteChannelIDs: [String]
@@ -332,7 +335,6 @@ struct AppBackupPayload: Codable {
     var pinnedCategories: [String]
     var hiddenCategories: [String]
     var cleanChannelNames: Bool
-    var defaultEngine: PlayerEngine
     var bufferPreset: BufferPreset
     var minimizeStalling: Bool
     var bufferWhilePaused: Bool
@@ -340,13 +342,15 @@ struct AppBackupPayload: Codable {
     var defaultAspectMode: VideoAspectMode
     var keepScreenAwake: Bool
     var externalPlayer: ExternalPlayerApp
-    var proxyConfig: ProxyConfig
     var qualityPriorityEnabled: Bool
     var scoreRefreshInterval: ScoreRefreshInterval
     var playlistRefreshInterval: PlaylistRefreshInterval
     var defaultSportCategory: String
     var favoriteLeagues: [SportLeague]
     var hiddenLeagues: [SportLeague]
+    var appTheme: AppTheme?
+    var cardGradientStyle: CardGradientStyle?
+    var useLocalCastRelay: Bool?
 }
 
 // MARK: - Sports Hub Models
@@ -655,6 +659,14 @@ struct SportEvent: Identifiable, Hashable {
     let title: String
     let homeTeam: String
     let awayTeam: String
+    let homeFullName: String
+    let awayFullName: String
+    let homeAbbrev: String
+    let awayAbbrev: String
+    let homeColorHex: String?
+    let awayColorHex: String?
+    let homeAltColorHex: String?
+    let awayAltColorHex: String?
     let homeScore: String
     let awayScore: String
     let homeLogo: URL?
@@ -804,5 +816,61 @@ enum DiscoverFilter: String, CaseIterable, Identifiable {
     case uhd4k = "4K / UHD"
     case favorites = "Saved"
     case all = "All TV"
+    var id: String { rawValue }
+}
+
+
+// MARK: - Tiered Event-to-Stream Match Metadata
+
+enum MatchReason: String, Hashable {
+    case pinned = "Pinned"
+    case directMatchup = "Direct Match"
+    case teamEvent = "Team Feed"
+    case officialNetwork = "Official TV"
+    case leagueBroadcaster = "League Feed"
+}
+
+struct MatchedChannel: Identifiable, Hashable {
+    var id: String { channel.id }
+    let channel: Channel
+    let reason: MatchReason
+    let score: Int
+}
+
+// MARK: - Multi-Category Search & Discover Dropdown Filters
+
+enum DiscoverGenre: String, CaseIterable, Identifiable, Hashable {
+    case all = "All Categories"
+    case sports = "Sports"
+    case movies = "Movies"
+    case entertainment = "Entertainment"
+    case news = "News"
+    case kids = "Kids & Family"
+    case documentary = "Documentary"
+    case music = "Music"
+    case twentyFourSeven = "24/7"
+
+    var id: String { rawValue }
+
+    var keywords: [String] {
+        switch self {
+        case .all: return []
+        case .sports: return ["sport", "espn", "sky sport", "tnt sport", "bein", "dazn", "nfl", "nba", "nhl", "mlb", "epl", "ucl", "ppv", "ufc", "f1", "soccer", "football", "tennis", "golf", "nwsl", "fox sport", "cbs sport"]
+        case .movies: return ["movie", "cinema", "film", "hbo", "showtime", "starz", "cinemax", "amc", "tcm", "box office", "sky cinema", "action", "thriller", "comedy"]
+        case .entertainment: return ["entertainment", "drama", "comedy", "usa", "tbs", "tnt", "fx", "syfy", "bravo", "tlc", "mtv", "itv", "bbc", "abc", "nbc", "cbs", "fox", "cw"]
+        case .news: return ["news", "cnn", "msnbc", "fox news", "bbc news", "sky news", "cnbc", "bloomberg", "al jazeera", "euronews", "weather"]
+        case .kids: return ["kids", "disney", "nickelodeon", "nick", "cartoon", "boomerang", "pbs kids", "family", "junior", "cbeebies", "baby"]
+        case .documentary: return ["doc", "discovery", "national geographic", "nat geo", "history", "animal planet", "science", "nature", "travel", "smithsonian"]
+        case .music: return ["music", "mtv", "vh1", "vevo", "concert", "radio", "hits", "club"]
+        case .twentyFourSeven: return ["24/7", "24x7", "marathon"]
+        }
+    }
+}
+
+enum DiscoverQualityFilter: String, CaseIterable, Identifiable, Hashable {
+    case all = "All Quality"
+    case uhd4k = "4K / UHD"
+    case fhd60 = "FHD / 60FPS"
+    case savedOnly = "Saved Only"
     var id: String { rawValue }
 }

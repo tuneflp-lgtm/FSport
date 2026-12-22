@@ -44,16 +44,23 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - Appearance & Theme Settings (v7)
+    @Published var appTheme: AppTheme = .nuvioPure {
+        didSet { UserDefaults.standard.set(appTheme.rawValue, forKey: "appTheme") }
+    }
+    @Published var cardGradientStyle: CardGradientStyle = .teamColors {
+        didSet { UserDefaults.standard.set(cardGradientStyle.rawValue, forKey: "cardGradientStyle") }
+    }
+
     // MARK: - Precomputed Fast Projections (Computed Off-Main-Thread — Zero UI Lag)
     @Published private(set) var filteredChannels: [Channel] = []
     @Published private(set) var favoriteChannels: [Channel] = []
     @Published private(set) var recentChannels: [Channel] = []
     @Published private(set) var visibleCategories: [(name: String, count: Int, isPinned: Bool)] = []
     @Published private(set) var visibleCategorySummaries: [CategorySummary] = []
-    @Published private(set) var discoverSportsChannels: [Channel] = []
-    @Published private(set) var discoverUHDChannels: [Channel] = []
     @Published private(set) var leagueNetworks: [Channel] = []
     @Published private(set) var matchedChannelsByEventID: [String: [Channel]] = [:]
+    @Published private(set) var matchedDetailsByEventID: [String: [MatchedChannel]] = [:]
     @Published private(set) var cleanNameCache: [String: String] = [:]
     @Published private(set) var qualityBadgesCache: [String: [String]] = [:]
 
@@ -64,7 +71,7 @@ final class AppState: ObservableObject {
     private var filterTask: Task<Void, Never>?
     private var matchTask: Task<Void, Never>?
 
-    // MARK: - Language & Country Filtering
+    // MARK: - Language & Country Filtering (5 Default Regions Pre-Enabled)
     @Published var selectedRegions: Set<RegionFilter> = [.us, .uk, .ca, .english, .es] {
         didSet {
             saveCodable(Array(selectedRegions), key: "selectedRegions")
@@ -81,10 +88,7 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(cleanChannelNames, forKey: "cleanChannelNames") }
     }
 
-    // MARK: - Level 2 Playback & Buffer Settings
-    @Published var defaultEngine: PlayerEngine = .auto {
-        didSet { UserDefaults.standard.set(defaultEngine.rawValue, forKey: "defaultEngine") }
-    }
+    // MARK: - Pure AVPlayer Playback, Buffer & Chromecast Settings
     @Published var bufferPreset: BufferPreset = .balanced {
         didSet { UserDefaults.standard.set(bufferPreset.rawValue, forKey: "bufferPreset") }
     }
@@ -98,7 +102,10 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(autoReconnectSeconds, forKey: "autoReconnectSeconds") }
     }
     @Published var defaultAspectMode: VideoAspectMode = .fit {
-        didSet { UserDefaults.standard.set(defaultAspectMode.rawValue, forKey: "defaultAspectMode") }
+        didSet {
+            UserDefaults.standard.set(defaultAspectMode.rawValue, forKey: "defaultAspectMode")
+            PlaybackController.shared.setAspectMode(defaultAspectMode)
+        }
     }
     @Published var keepScreenAwake: Bool = true {
         didSet {
@@ -109,8 +116,8 @@ final class AppState: ObservableObject {
     @Published var externalPlayer: ExternalPlayerApp = .vlc {
         didSet { UserDefaults.standard.set(externalPlayer.rawValue, forKey: "externalPlayer") }
     }
-    @Published var proxyConfig: ProxyConfig = ProxyConfig() {
-        didSet { saveCodable(proxyConfig, key: "proxyConfig") }
+    @Published var useLocalCastRelay: Bool = false {
+        didSet { UserDefaults.standard.set(useLocalCastRelay, forKey: "useLocalCastRelay") }
     }
     @Published var sleepTimer: SleepTimerOption = .off {
         didSet { configureSleepTimer() }
@@ -184,6 +191,9 @@ final class AppState: ObservableObject {
         didSet {
             multiViewChannels[0] = activeChannel
             applyIdleTimer()
+            if activeChannel == nil {
+                PlaybackController.shared.stop()
+            }
         }
     }
     @Published var secondaryChannel: Channel? {
@@ -225,6 +235,10 @@ final class AppState: ObservableObject {
 
     func matchedChannels(for event: SportEvent) -> [Channel] {
         matchedChannelsByEventID[event.id] ?? []
+    }
+
+    func matchedDetails(for event: SportEvent) -> [MatchedChannel] {
+        matchedDetailsByEventID[event.id] ?? []
     }
 
     var allKnownEvents: [SportEvent] {
@@ -304,13 +318,11 @@ final class AppState: ObservableObject {
         let prioritizeQ = qualityPriorityEnabled
 
         filterTask = Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [Channel], [(name: String, count: Int, isPinned: Bool)], [CategorySummary], [Channel], [Channel], [Channel]) in
+            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [Channel], [(name: String, count: Int, isPinned: Bool)], [CategorySummary], [Channel]) in
                 var filteredIdx: [IndexedChannel] = []
                 filteredIdx.reserveCapacity(allIndexed.count)
                 var counts: [String: Int] = [:]
                 var previewLogos: [String: [URL]] = [:]
-                var sportsDisc: [Channel] = []
-                var uhdDisc: [Channel] = []
 
                 for item in allIndexed {
                     let group = item.channel.group
@@ -328,12 +340,6 @@ final class AppState: ObservableObject {
                             arr.append(logo)
                             previewLogos[group] = arr
                         }
-                    }
-                    if item.isSportsOrEvent && sportsDisc.count < 90 {
-                        sportsDisc.append(item.channel)
-                    }
-                    if item.qualityBadges.contains("4K") && uhdDisc.count < 90 {
-                        uhdDisc.append(item.channel)
                     }
                 }
 
@@ -365,7 +371,7 @@ final class AppState: ObservableObject {
                 }
 
                 let networks = ChannelMatcher.detectLeagueNetworks(from: filteredIdx, prioritizeQuality: prioritizeQ)
-                return (filteredIdx, rawFiltered, sortedCats, summaries, networks, sportsDisc, uhdDisc)
+                return (filteredIdx, rawFiltered, sortedCats, summaries, networks)
             }.value
 
             guard !Task.isCancelled else { return }
@@ -374,8 +380,6 @@ final class AppState: ObservableObject {
             self.visibleCategories = result.2
             self.visibleCategorySummaries = result.3
             self.leagueNetworks = result.4
-            self.discoverSportsChannels = result.5
-            self.discoverUHDChannels = result.6
             self.rebuildQuickLists()
             self.scheduleEventMatching()
         }
@@ -384,7 +388,6 @@ final class AppState: ObservableObject {
     private func rebuildQuickLists() {
         let favs = favoriteChannelIDs
         favoriteChannels = filteredChannels.filter { favs.contains($0.id) }
-        // Safe lookup via channelsByID — NEVER crashes on duplicate channel IDs
         recentChannels = recentChannelIDs.compactMap { channelsByID[$0] }
     }
 
@@ -398,16 +401,17 @@ final class AppState: ObservableObject {
 
         guard !events.isEmpty, !indexed.isEmpty else {
             matchedChannelsByEventID = [:]
+            matchedDetailsByEventID = [:]
             return
         }
 
         matchTask = Task {
-            let map = await Task.detached(priority: .userInitiated) { () -> [String: [Channel]] in
-                var out: [String: [Channel]] = [:]
+            let detailMap = await Task.detached(priority: .userInitiated) { () -> [String: [MatchedChannel]] in
+                var out: [String: [MatchedChannel]] = [:]
                 out.reserveCapacity(events.count)
                 for ev in events {
                     if Task.isCancelled { return [:] }
-                    out[ev.id] = ChannelMatcher.matchChannels(
+                    out[ev.id] = ChannelMatcher.matchChannelsDetailed(
                         for: ev,
                         from: indexed,
                         manualOverrideID: overrides[ev.id],
@@ -419,8 +423,9 @@ final class AppState: ObservableObject {
             }.value
 
             guard !Task.isCancelled else { return }
-            self.matchedChannelsByEventID = map
-            if let currentEvent = self.activeEvent, let updated = map[currentEvent.id] {
+            self.matchedDetailsByEventID = detailMap
+            self.matchedChannelsByEventID = detailMap.mapValues { $0.map { $0.channel } }
+            if let currentEvent = self.activeEvent, let updated = self.matchedChannelsByEventID[currentEvent.id] {
                 self.activeEventFeeds = updated
             }
         }
@@ -438,6 +443,49 @@ final class AppState: ObservableObject {
                     hits.append(item.channel)
                     if hits.count >= limit { break }
                 }
+            }
+            return hits
+        }.value
+    }
+
+    /// Multi-category Discover query (Genre OR exact Playlist Group + Quality + Playlist filter)
+    func discoverChannelsAsync(
+        genre: DiscoverGenre,
+        selectedGroup: String?,
+        quality: DiscoverQualityFilter,
+        playlistID: String?,
+        limit: Int = 90
+    ) async -> [Channel] {
+        let indexed = indexedFilteredChannels
+        let favs = favoriteChannelIDs
+        let keywords = genre.keywords
+        return await Task.detached(priority: .userInitiated) {
+            var hits: [Channel] = []
+            hits.reserveCapacity(min(limit, 90))
+            for item in indexed {
+                if let playlistID, item.channel.playlistID != playlistID {
+                    continue
+                }
+                if let selectedGroup {
+                    if item.channel.group != selectedGroup { continue }
+                } else if genre != .all {
+                    if !keywords.contains(where: { item.haystackLower.contains($0) }) {
+                        continue
+                    }
+                }
+                switch quality {
+                case .all:
+                    break
+                case .uhd4k:
+                    if !item.qualityBadges.contains("4K") { continue }
+                case .fhd60:
+                    let hasHigh = item.qualityBadges.contains("FHD") || item.qualityBadges.contains("4K") || item.qualityBadges.contains("60FPS")
+                    if !hasHigh { continue }
+                case .savedOnly:
+                    if !favs.contains(item.channel.id) { continue }
+                }
+                hits.append(item.channel)
+                if hits.count >= limit { break }
             }
             return hits
         }.value
@@ -461,20 +509,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Playback Controls
-
-    func resolvedEngine(for channel: Channel) -> PlayerEngine {
-        switch defaultEngine {
-        case .avplayer: return .avplayer
-        case .vlc: return .vlc
-        case .auto:
-            let lower = channel.streamURL.absoluteString.lowercased()
-            if lower.hasSuffix(".ts") || lower.contains("mpegts") || proxyConfig.isEnabled {
-                return .vlc
-            }
-            return .avplayer
-        }
-    }
+    // MARK: - Playback Controls (Shared Persistent AVPlayer Session + Chromecast)
 
     func play(_ channel: Channel, expand: Bool = true, forEvent event: SportEvent? = nil) {
         activeChannel = channel
@@ -492,6 +527,26 @@ final class AppState: ObservableObject {
         recordRecent(channel)
         isInAppPiP = false
         isPlayerExpanded = expand
+
+        // Load into the single persistent AVPlayer (zero re-buffer on PiP/fullscreen transitions)
+        PlaybackController.shared.load(
+            channel: channel,
+            bufferSeconds: Double(bufferPreset.rawValue),
+            minimizeStalling: minimizeStalling,
+            bufferWhilePaused: bufferWhilePaused,
+            autoReconnectSeconds: autoReconnectSeconds,
+            aspectMode: defaultAspectMode
+        )
+
+        // If connected to Chromecast, also send the stream to the TV
+        if CastManager.shared.isConnected {
+            CastManager.shared.cast(
+                channel: channel,
+                displayName: displayName(for: channel),
+                useLocalRelay: useLocalCastRelay
+            )
+            showToast("Casting to \(CastManager.shared.connectedDeviceName ?? "TV")")
+        }
     }
 
     func openInMultiView(secondary channel: Channel) {
@@ -515,7 +570,6 @@ final class AppState: ObservableObject {
             recentChannelIDs = Array(recentChannelIDs.prefix(20))
         }
     }
-
 
     // MARK: - Floating Toast Feedback
 
@@ -718,20 +772,12 @@ final class AppState: ObservableObject {
         isLoadingStandings = false
     }
 
-    func fetchUpcomingWeekForMySports() async {
-        let targetLeagues = favoriteLeagues.isEmpty
-            ? [SportLeague.premierLeague, .championsLeague, .laLiga, .nwsl, .nfl, .nba]
-            : favoriteLeagues
-        isLoadingMySports = true
-        let events = await SportsService.shared.fetchEventsAcrossLeagues(targetLeagues, date: targetDate(for: selectedDayOffset))
-        allFavoriteEvents = sortEvents(events)
-        isLoadingMySports = false
-    }
-
     func isEventPinned(_ event: SportEvent) -> Bool {
         pinnedTeams.contains { team in
             event.homeTeam.localizedCaseInsensitiveContains(team) ||
-            event.awayTeam.localizedCaseInsensitiveContains(team)
+            event.awayTeam.localizedCaseInsensitiveContains(team) ||
+            event.homeFullName.localizedCaseInsensitiveContains(team) ||
+            event.awayFullName.localizedCaseInsensitiveContains(team)
         }
     }
 
@@ -780,7 +826,6 @@ final class AppState: ObservableObject {
             pinnedCategories: Array(pinnedCategories),
             hiddenCategories: Array(hiddenCategories),
             cleanChannelNames: cleanChannelNames,
-            defaultEngine: defaultEngine,
             bufferPreset: bufferPreset,
             minimizeStalling: minimizeStalling,
             bufferWhilePaused: bufferWhilePaused,
@@ -788,13 +833,15 @@ final class AppState: ObservableObject {
             defaultAspectMode: defaultAspectMode,
             keepScreenAwake: keepScreenAwake,
             externalPlayer: externalPlayer,
-            proxyConfig: proxyConfig,
             qualityPriorityEnabled: qualityPriorityEnabled,
             scoreRefreshInterval: scoreRefreshInterval,
             playlistRefreshInterval: playlistRefreshInterval,
             defaultSportCategory: defaultSportCategory.rawValue,
             favoriteLeagues: favoriteLeagues,
-            hiddenLeagues: Array(hiddenLeagues)
+            hiddenLeagues: Array(hiddenLeagues),
+            appTheme: appTheme,
+            cardGradientStyle: cardGradientStyle,
+            useLocalCastRelay: useLocalCastRelay
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -813,7 +860,6 @@ final class AppState: ObservableObject {
         pinnedCategories = Set(payload.pinnedCategories)
         hiddenCategories = Set(payload.hiddenCategories)
         cleanChannelNames = payload.cleanChannelNames
-        defaultEngine = payload.defaultEngine
         bufferPreset = payload.bufferPreset
         minimizeStalling = payload.minimizeStalling
         bufferWhilePaused = payload.bufferWhilePaused
@@ -821,13 +867,15 @@ final class AppState: ObservableObject {
         defaultAspectMode = payload.defaultAspectMode
         keepScreenAwake = payload.keepScreenAwake
         externalPlayer = payload.externalPlayer
-        proxyConfig = payload.proxyConfig
         qualityPriorityEnabled = payload.qualityPriorityEnabled
         scoreRefreshInterval = payload.scoreRefreshInterval
         playlistRefreshInterval = payload.playlistRefreshInterval
         defaultSportCategory = SportCategory(rawValue: payload.defaultSportCategory) ?? .soccer
         favoriteLeagues = payload.favoriteLeagues
         hiddenLeagues = Set(payload.hiddenLeagues)
+        if let theme = payload.appTheme { appTheme = theme }
+        if let grad = payload.cardGradientStyle { cardGradientStyle = grad }
+        if let relay = payload.useLocalCastRelay { useLocalCastRelay = relay }
     }
 
     // MARK: - Persistence Helpers
@@ -853,6 +901,12 @@ final class AppState: ObservableObject {
         if let sortRaw = ud.string(forKey: "categorySortMode"), let mode = CategorySortMode(rawValue: sortRaw) {
             categorySortMode = mode
         }
+        if let themeRaw = ud.string(forKey: "appTheme"), let theme = AppTheme(rawValue: themeRaw) {
+            appTheme = theme
+        }
+        if let gradRaw = ud.string(forKey: "cardGradientStyle"), let style = CardGradientStyle(rawValue: gradRaw) {
+            cardGradientStyle = style
+        }
         if let regions = loadCodable([RegionFilter].self, key: "selectedRegions") {
             selectedRegions = Set(regions)
         } else {
@@ -861,7 +915,6 @@ final class AppState: ObservableObject {
         if ud.object(forKey: "keepUnlabeledAndSports") != nil { keepUnlabeledAndSports = ud.bool(forKey: "keepUnlabeledAndSports") }
         if ud.object(forKey: "cleanChannelNames") != nil { cleanChannelNames = ud.bool(forKey: "cleanChannelNames") }
 
-        if let engRaw = ud.string(forKey: "defaultEngine"), let eng = PlayerEngine(rawValue: engRaw) { defaultEngine = eng }
         if ud.object(forKey: "bufferPreset") != nil, let bp = BufferPreset(rawValue: ud.integer(forKey: "bufferPreset")) { bufferPreset = bp }
         if ud.object(forKey: "minimizeStalling") != nil { minimizeStalling = ud.bool(forKey: "minimizeStalling") }
         if ud.object(forKey: "bufferWhilePaused") != nil { bufferWhilePaused = ud.bool(forKey: "bufferWhilePaused") }
@@ -869,7 +922,7 @@ final class AppState: ObservableObject {
         if let aspectRaw = ud.string(forKey: "defaultAspectMode"), let aspect = VideoAspectMode(rawValue: aspectRaw) { defaultAspectMode = aspect }
         if ud.object(forKey: "keepScreenAwake") != nil { keepScreenAwake = ud.bool(forKey: "keepScreenAwake") }
         if let extRaw = ud.string(forKey: "externalPlayer"), let ext = ExternalPlayerApp(rawValue: extRaw) { externalPlayer = ext }
-        if let proxy = loadCodable(ProxyConfig.self, key: "proxyConfig") { proxyConfig = proxy }
+        useLocalCastRelay = ud.bool(forKey: "useLocalCastRelay")
 
         if ud.object(forKey: "playlistRefreshInterval") != nil, let pri = PlaylistRefreshInterval(rawValue: ud.integer(forKey: "playlistRefreshInterval")) {
             playlistRefreshInterval = pri

@@ -133,7 +133,7 @@ struct HomeView: View {
             }
             .padding(.bottom, 120)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(appState.appTheme.backgroundGradient.ignoresSafeArea())
         .sheet(item: $selectedEvent) { event in
             EventChannelsSheet(event: event)
                 .environmentObject(appState)
@@ -189,7 +189,10 @@ struct FeaturedMatchHeroSlide: View {
 
     private var gradientPair: (Color, Color) {
         let idx = abs((event.awayTeam + event.homeTeam).hashValue) % Self.heroPalettes.count
-        return Self.heroPalettes[idx]
+        let fallback = Self.heroPalettes[idx]
+        let away = Color.clubColor(primaryHex: event.awayColorHex, alternateHex: event.awayAltColorHex, fallback: fallback.0)
+        let home = Color.clubColor(primaryHex: event.homeColorHex, alternateHex: event.homeAltColorHex, fallback: fallback.1)
+        return (away, home)
     }
 
     private var metaLine: String {

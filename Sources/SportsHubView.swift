@@ -300,7 +300,7 @@ struct SportsHubView: View {
             .padding(.top, 8)
             .padding(.bottom, 120)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(appState.appTheme.backgroundGradient.ignoresSafeArea())
         .sheet(item: $selectedEvent) { event in
             EventChannelsSheet(event: event)
                 .environmentObject(appState)
@@ -376,6 +376,7 @@ struct SportsHubView: View {
                                         hideScores: appState.hideScores,
                                         isPinned: appState.isEventPinned(event),
                                         hasAlert: appState.scheduledAlertEventIDs.contains(event.id),
+                                        gradientStyle: appState.cardGradientStyle,
                                         onToggleAlert: { Task { await appState.toggleKickoffAlert(for: event) } }
                                     )
                                     .frame(width: 278)
@@ -422,6 +423,7 @@ struct SportsHubView: View {
                             hideScores: appState.hideScores,
                             isPinned: appState.isEventPinned(event),
                             hasAlert: appState.scheduledAlertEventIDs.contains(event.id),
+                            gradientStyle: appState.cardGradientStyle,
                             onToggleAlert: { Task { await appState.toggleKickoffAlert(for: event) } }
                         )
                         .onTapGesture { selectedEvent = event }
@@ -577,21 +579,28 @@ struct NuvioGradientMatchCard: View {
     let hideScores: Bool
     let isPinned: Bool
     let hasAlert: Bool
+    var gradientStyle: CardGradientStyle = .teamColors
     let onToggleAlert: () -> Void
 
     private static let palettes: [(Color, Color)] = [
-        (Color(red: 0.16, green: 0.10, blue: 0.22), Color(red: 0.09, green: 0.09, blue: 0.11)), // Plum / Charcoal
-        (Color(red: 0.06, green: 0.14, blue: 0.44), Color(red: 0.34, green: 0.07, blue: 0.10)), // Royal Blue / Crimson
-        (Color(red: 0.24, green: 0.22, blue: 0.08), Color(red: 0.18, green: 0.09, blue: 0.09)), // Olive Gold / Maroon
-        (Color(red: 0.32, green: 0.07, blue: 0.12), Color(red: 0.08, green: 0.14, blue: 0.20)), // Ruby / Slate Blue
-        (Color(red: 0.06, green: 0.24, blue: 0.38), Color(red: 0.07, green: 0.09, blue: 0.14)), // Electric Fjord Navy
-        (Color(red: 0.06, green: 0.24, blue: 0.20), Color(red: 0.10, green: 0.10, blue: 0.14))  // Deep Emerald / Dark
+        (Color(red: 0.06, green: 0.18, blue: 0.54), Color(red: 0.42, green: 0.07, blue: 0.12)), // Royal Blue / Crimson
+        (Color(red: 0.36, green: 0.28, blue: 0.06), Color(red: 0.36, green: 0.09, blue: 0.12)), // Gold / Atlético Red
+        (Color(red: 0.28, green: 0.10, blue: 0.36), Color(red: 0.10, green: 0.12, blue: 0.18)), // Plum / Charcoal
+        (Color(red: 0.42, green: 0.08, blue: 0.14), Color(red: 0.08, green: 0.22, blue: 0.36)), // Ruby / Navy
+        (Color(red: 0.06, green: 0.32, blue: 0.28), Color(red: 0.12, green: 0.12, blue: 0.18)), // Emerald / Slate
+        (Color(red: 0.08, green: 0.26, blue: 0.48), Color(red: 0.30, green: 0.16, blue: 0.08))  // Ocean / Amber
     ]
 
     private var cardGradientColors: [Color] {
+        if gradientStyle == .minimal {
+            return [FjordTheme.card, FjordTheme.card]
+        }
         let hash = abs((event.awayTeam + event.homeTeam).hashValue)
-        let pair = Self.palettes[hash % Self.palettes.count]
-        return [pair.0, pair.1]
+        let fallback = Self.palettes[hash % Self.palettes.count]
+        let away = Color.clubColor(primaryHex: event.awayColorHex, alternateHex: event.awayAltColorHex, fallback: fallback.0)
+        let home = Color.clubColor(primaryHex: event.homeColorHex, alternateHex: event.homeAltColorHex, fallback: fallback.1)
+        let intensity: Double = (gradientStyle == .teamColors) ? 0.68 : 0.36
+        return [away.opacity(intensity), home.opacity(intensity)]
     }
 
     private var formattedKickoff: String {
@@ -689,11 +698,19 @@ struct NuvioGradientMatchCard: View {
         }
         .padding(14)
         .background(
-            LinearGradient(
-                colors: cardGradientColors,
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
+            ZStack {
+                FjordTheme.card
+                LinearGradient(
+                    colors: cardGradientColors,
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                LinearGradient(
+                    colors: [Color.black.opacity(0.15), Color.black.opacity(0.45)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            },
             in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
         .overlay(
@@ -886,8 +903,8 @@ struct EventChannelsSheet: View {
     @State private var summary: MatchSummary?
     @State private var isLoadingSummary: Bool = false
 
-    private var matchedChannels: [Channel] {
-        appState.matchedChannels(for: event)
+    private var matchedDetails: [MatchedChannel] {
+        appState.matchedDetails(for: event)
     }
 
     var body: some View {
@@ -989,21 +1006,35 @@ struct EventChannelsSheet: View {
     private var streamsTab: some View {
         List {
             Section("Verified Matched Channels") {
-                if matchedChannels.isEmpty {
+                if matchedDetails.isEmpty {
                     Text("Not on your channels automatically. Search your playlist below to assign & pin a stream for this game.")
                         .foregroundStyle(.secondary)
                         .font(.subheadline)
                 } else {
-                    ForEach(matchedChannels) { channel in
+                    ForEach(matchedDetails) { item in
+                        let channel = item.channel
                         Button {
+                            HapticsManager.light()
                             appState.play(channel, expand: true, forEvent: event)
                             dismiss()
                         } label: {
                             HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(appState.displayName(for: channel))
-                                        .font(.subheadline.bold())
-                                        .foregroundStyle(.white)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(appState.displayName(for: channel))
+                                            .font(.subheadline.bold())
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(item.reason.rawValue)
+                                            .font(.system(size: 9, weight: .heavy))
+                                            .foregroundStyle(item.reason == .directMatchup || item.reason == .pinned ? Color.black : Color.white)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                (item.reason == .directMatchup || item.reason == .pinned ? FjordTheme.matchGreen : appState.appTheme.accentColor.opacity(0.45)),
+                                                in: Capsule()
+                                            )
+                                    }
                                     HStack(spacing: 6) {
                                         Text(channel.group)
                                             .font(.caption)
@@ -1011,17 +1042,17 @@ struct EventChannelsSheet: View {
                                         ForEach(appState.qualityBadges(for: channel), id: \.self) { badge in
                                             Text(badge)
                                                 .font(.system(size: 9, weight: .bold))
-                                                .foregroundStyle(FjordTheme.iceCyan)
+                                                .foregroundStyle(.white)
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
-                                                .background(FjordTheme.electricBlue.opacity(0.2), in: Capsule())
+                                                .background(Color.white.opacity(0.16), in: Capsule())
                                         }
                                     }
                                 }
                                 Spacer()
                                 Image(systemName: "play.circle.fill")
                                     .font(.title3)
-                                    .foregroundStyle(FjordTheme.electricBlue)
+                                    .foregroundStyle(appState.appTheme.accentColor)
                             }
                         }
                     }

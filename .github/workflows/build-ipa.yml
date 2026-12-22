@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-ios:
     name: Build iOS IPA
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,23 +51,20 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Ensure CocoaPods is installed
-        run: |
-          if ! command -v pod &> /dev/null; then
-            brew install cocoapods
-          fi
-
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Install MobileVLCKit via CocoaPods
-        run: pod install --repo-update
+      - name: Resolve Swift Packages (GoogleCast)
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project FjordSports.xcodeproj \
+            -scheme FjordSports-iOS
 
       - name: Build unsigned iOS app
         run: |
           set -o pipefail
           xcodebuild \
-            -workspace FjordSports.xcworkspace \
+            -project FjordSports.xcodeproj \
             -scheme FjordSports-iOS \
             -configuration Release \
             -sdk iphoneos \
@@ -121,5 +118,5 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "F Sport Build #${{ github.run_number }}" \
-            --notes "Unsigned Level 2 (AVPlayer + MobileVLCKit) IPA build from commit ${{ github.sha }}." \
+            --notes "Unsigned Pure AVPlayer + Chromecast IPA build from commit ${{ github.sha }}." \
             --latest

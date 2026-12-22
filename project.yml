@@ -5,6 +5,11 @@ options:
     iOS: "17.0"
   createIntermediateGroups: true
 
+packages:
+  GoogleCast:
+    url: https://github.com/googlecast/google-cast-ios-sdk
+    from: 4.8.6
+
 settings:
   base:
     PRODUCT_NAME: FjordSports
@@ -23,6 +28,9 @@ targets:
     sources:
       - path: Sources
       - path: Resources
+    dependencies:
+      - package: GoogleCast
+        product: GoogleCastDynamic
     scheme: {}
     settings:
       base:
@@ -34,13 +42,17 @@ targets:
       path: Info-iOS.plist
       properties:
         CFBundleDisplayName: F Sport
-        CFBundleShortVersionString: "6.0"
-        CFBundleVersion: "6"
+        CFBundleShortVersionString: "7.0"
+        CFBundleVersion: "7"
         LSRequiresIPhoneOS: true
         UILaunchScreen:
           UIColorName: ""
         UIBackgroundModes:
           - audio
+        NSLocalNetworkUsageDescription: "F Sport uses your local Wi-Fi network to discover Chromecast devices and stream live video to your TV."
+        NSBonjourServices:
+          - _googlecast._tcp
+          - _CC1AD845._googlecast._tcp
         LSApplicationQueriesSchemes:
           - vlc-x-callback
           - outplayer

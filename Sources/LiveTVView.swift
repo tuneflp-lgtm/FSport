@@ -11,20 +11,10 @@ struct LiveTVView: View {
     @State private var inlineSearchText: String = ""
     @State private var searchResults: [Channel] = []
 
-    // Fjord Inline Player States
-    @State private var inlineEngine: PlayerEngine = .avplayer
-    @State private var inlineReloadToken = UUID()
-    @State private var inlinePiPTrigger: UUID? = nil
-    @State private var pendingInlinePiP: Bool = false
-    @State private var inlineMuted = false
-    @State private var inlinePaused = false
-    @State private var inlineSeekRequest: PlayerSeekRequest? = nil
+    // Shared Persistent AVPlayer & Chromecast Observers (Zero Cut / Zero Re-Buffer!)
+    @ObservedObject private var playback = PlaybackController.shared
+    @ObservedObject private var castManager = CastManager.shared
     @State private var showInlineControls = true
-    @State private var inlineTechInfo = StreamTechInfo()
-    @State private var inlineAudioTracks: [PlayerTrack] = []
-    @State private var inlineSubtitleTracks: [PlayerTrack] = []
-    @State private var inlineSelectedAudioID: String?
-    @State private var inlineSelectedSubtitleID: String?
     @State private var showInlineTracksSheet: Bool = false
     @State private var groupPageLimits: [String: Int] = [:]
 
@@ -37,7 +27,7 @@ struct LiveTVView: View {
 
     var body: some View {
         ZStack(alignment: .leading) {
-            Color.black.ignoresSafeArea()
+            appState.appTheme.backgroundGradient.ignoresSafeArea()
 
             VStack(spacing: 0) {
                 // Top-Right Nuvio Settings Avatar
@@ -348,11 +338,12 @@ struct LiveTVView: View {
         }
         .sheet(isPresented: $showInlineTracksSheet) {
             TrackSelectionSheet(
-                audioTracks: inlineAudioTracks,
-                subtitleTracks: inlineSubtitleTracks,
-                selectedAudioID: $inlineSelectedAudioID,
-                selectedSubtitleID: $inlineSelectedSubtitleID
+                audioTracks: playback.audioTracks,
+                subtitleTracks: playback.subtitleTracks,
+                selectedAudioID: $playback.selectedAudioTrackID,
+                selectedSubtitleID: $playback.selectedSubtitleTrackID
             )
+            .environmentObject(appState)
             .presentationDetents([.medium])
         }
     }
@@ -429,66 +420,33 @@ struct LiveTVView: View {
         }
     }
 
-    // MARK: - Fjord Inline Video Player + Now Playing Info Strip
+    // MARK: - Fjord Inline Video Player + Now Playing Info Strip (Zero-Buffer Shared AVPlayer + Chromecast)
 
     private func inlinePlayerSection(active: Channel) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack {
-                DualEnginePlayerSurface(
-                    channel: active,
-                    engine: inlineEngine,
-                    aspectMode: appState.defaultAspectMode,
-                    isMuted: inlineMuted,
-                    isPaused: inlinePaused,
-                    seekRequest: inlineSeekRequest,
-                    reloadToken: inlineReloadToken,
-                    pipToggleTrigger: inlinePiPTrigger,
-                    selectedAudioTrackID: inlineSelectedAudioID,
-                    selectedSubtitleTrackID: inlineSelectedSubtitleID,
-                    showsNativeControls: false,
-                    onTracksLoaded: { audio, subs in
-                        inlineAudioTracks = audio
-                        inlineSubtitleTracks = subs
-                    },
-                    onStatusChange: { msg in
-                        if pendingInlinePiP && msg == nil && inlineEngine == .avplayer {
-                            pendingInlinePiP = false
-                            inlinePiPTrigger = UUID()
+                PersistentVideoHostView(aspectMode: playback.aspectMode)
+                    .frame(maxWidth: .infinity)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .background(Color.black)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showInlineControls.toggle()
                         }
-                    },
-                    onTechInfoUpdate: { info in
-                        inlineTechInfo = info
                     }
-                )
-                .frame(maxWidth: .infinity)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .background(Color.black)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showInlineControls.toggle()
-                    }
-                }
 
                 if showInlineControls {
                     VStack {
                         HStack(spacing: 8) {
                             Menu {
                                 Button {
-                                    HapticsManager.light()
-                                    inlineEngine = (inlineEngine == .vlc) ? .avplayer : .vlc
-                                    inlineReloadToken = UUID()
-                                    appState.showToast(inlineEngine == .vlc ? "Switched to VLCKit" : "Switched to AVPlayer")
-                                } label: {
-                                    Label("Switch Engine (\(inlineEngine == .vlc ? "to AVPlayer" : "to VLCKit"))", systemImage: "cpu")
-                                }
-                                Button {
                                     showInlineTracksSheet = true
                                 } label: {
                                     Label("Audio & Subtitles", systemImage: "captions.bubble")
                                 }
                                 Button {
-                                    inlineReloadToken = UUID()
+                                    playback.reconnect()
                                 } label: {
                                     Label("Reconnect Stream", systemImage: "arrow.clockwise")
                                 }
@@ -522,23 +480,21 @@ struct LiveTVView: View {
 
                             Spacer()
 
-                            AirPlayRoutePickerButton()
+                            CastRouteButton(tint: castManager.isConnected ? UIColor(appState.appTheme.accentColor) : .white)
+                                .frame(width: 32, height: 32)
+                                .background(Color.black.opacity(0.45), in: Circle())
+
+                            AirPlayRoutePickerButton(accent: UIColor(appState.appTheme.accentColor))
                                 .frame(width: 32, height: 32)
                                 .background(Color.black.opacity(0.45), in: Circle())
 
                             Button {
                                 HapticsManager.light()
-                                if inlineEngine == .vlc {
-                                    inlineEngine = .avplayer
-                                    pendingInlinePiP = true
-                                    inlineReloadToken = UUID()
-                                } else {
-                                    inlinePiPTrigger = UUID()
-                                }
+                                playback.toggleSystemPiP()
                             } label: {
-                                Image(systemName: "pip.enter")
+                                Image(systemName: playback.isSystemPiPActive ? "pip.exit" : "pip.enter")
                                     .font(.caption.bold())
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(playback.isSystemPiPActive ? appState.appTheme.accentColor : Color.white)
                                     .frame(width: 32, height: 32)
                                     .background(Color.black.opacity(0.45), in: Circle())
                             }
@@ -574,7 +530,7 @@ struct LiveTVView: View {
 
                         HStack(spacing: 28) {
                             Button {
-                                inlineSeekRequest = PlayerSeekRequest(deltaSeconds: -10)
+                                playback.seekBy(seconds: -10)
                             } label: {
                                 Image(systemName: "gobackward.10")
                                     .font(.system(size: 18, weight: .semibold))
@@ -585,9 +541,9 @@ struct LiveTVView: View {
                             .buttonStyle(.plain)
 
                             Button {
-                                inlinePaused.toggle()
+                                playback.togglePlayPause()
                             } label: {
-                                Image(systemName: inlinePaused ? "play.fill" : "pause.fill")
+                                Image(systemName: playback.isPaused ? "play.fill" : "pause.fill")
                                     .font(.system(size: 24, weight: .bold))
                                     .foregroundStyle(.white)
                                     .frame(width: 56, height: 56)
@@ -596,7 +552,7 @@ struct LiveTVView: View {
                             .buttonStyle(.plain)
 
                             Button {
-                                inlineSeekRequest = PlayerSeekRequest(deltaSeconds: 10)
+                                playback.seekBy(seconds: 10)
                             } label: {
                                 Image(systemName: "goforward.10")
                                     .font(.system(size: 18, weight: .semibold))
@@ -611,9 +567,9 @@ struct LiveTVView: View {
 
                         HStack(spacing: 8) {
                             Button {
-                                inlineMuted.toggle()
+                                playback.isMuted.toggle()
                             } label: {
-                                Image(systemName: inlineMuted ? "speaker.slash.fill" : "waveform")
+                                Image(systemName: playback.isMuted ? "speaker.slash.fill" : "waveform")
                                     .font(.caption.bold())
                                     .foregroundStyle(.white)
                                     .frame(width: 32, height: 32)
@@ -634,7 +590,10 @@ struct LiveTVView: View {
                             Spacer()
 
                             Button {
-                                appState.isPlayerExpanded = true
+                                HapticsManager.light()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    appState.isPlayerExpanded = true
+                                }
                             } label: {
                                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                                     .font(.caption.bold())
@@ -671,12 +630,12 @@ struct LiveTVView: View {
                         let isFav = appState.favoriteChannelIDs.contains(active.id)
                         Image(systemName: isFav ? "bookmark.fill" : "bookmark")
                             .font(.title3.weight(.semibold))
-                            .foregroundStyle(isFav ? Color.white : FjordTheme.mutedText)
+                            .foregroundStyle(isFav ? appState.appTheme.accentColor : FjordTheme.mutedText)
                     }
                     .buttonStyle(.plain)
                 }
 
-                let badges = inlineTechInfo.badges(fallbackChannelName: active.name)
+                let badges = playback.techInfo.badges(fallbackChannelName: active.name)
                 if !badges.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
@@ -699,17 +658,9 @@ struct LiveTVView: View {
             Divider().overlay(FjordTheme.border)
         }
         .onAppear {
-            inlineEngine = appState.resolvedEngine(for: active)
-            inlinePaused = false
-            PiPRetainer.shared.onRestorePlayerUI = {
+            playback.onRestorePlayerUI = {
                 appState.isPlayerExpanded = true
             }
-        }
-        .onChange(of: active.id) { _, _ in
-            inlineEngine = appState.resolvedEngine(for: active)
-            inlinePaused = false
-            inlineTechInfo = StreamTechInfo()
-            inlineReloadToken = UUID()
         }
     }
 

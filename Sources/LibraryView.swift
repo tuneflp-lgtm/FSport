@@ -84,7 +84,7 @@ struct LibraryView: View {
             .padding(.top, 6)
             .padding(.bottom, 120)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(appState.appTheme.backgroundGradient.ignoresSafeArea())
         .sheet(item: $selectedEvent) { event in
             EventChannelsSheet(event: event)
                 .environmentObject(appState)
@@ -262,6 +262,7 @@ struct LibraryView: View {
                         hideScores: appState.hideScores,
                         isPinned: appState.isEventPinned(event),
                         hasAlert: true,
+                        gradientStyle: appState.cardGradientStyle,
                         onToggleAlert: { Task { await appState.toggleKickoffAlert(for: event) } }
                     )
                     .onTapGesture { selectedEvent = event }

@@ -7,6 +7,7 @@ struct FjordSportsApp: App {
 
     init() {
         configureAudioSession()
+        CastManager.shared.configure()
     }
 
     var body: some Scene {
@@ -14,7 +15,7 @@ struct FjordSportsApp: App {
             ContentView()
                 .environmentObject(appState)
                 .preferredColorScheme(.dark)
-                .tint(.white)
+                .tint(appState.appTheme.accentColor)
         }
     }
 

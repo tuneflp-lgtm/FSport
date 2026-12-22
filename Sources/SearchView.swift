@@ -4,7 +4,14 @@ struct SearchView: View {
     @EnvironmentObject var appState: AppState
     @State private var query: String = ""
     @State private var matchingChannels: [Channel] = []
-    @State private var discoverFilter: DiscoverFilter = .sports
+
+    // 3 Real Stackable Discover Dropdown Filters
+    @State private var selectedGenre: DiscoverGenre = .sports
+    @State private var selectedGroupName: String? = nil
+    @State private var selectedQuality: DiscoverQualityFilter = .all
+    @State private var selectedPlaylistID: String? = nil
+    @State private var discoverChannels: [Channel] = []
+
     @State private var selectedEvent: SportEvent?
 
     private var matchingEvents: [SportEvent] {
@@ -13,28 +20,31 @@ struct SearchView: View {
         return appState.allKnownEvents.filter {
             $0.homeTeam.localizedCaseInsensitiveContains(q) ||
             $0.awayTeam.localizedCaseInsensitiveContains(q) ||
+            $0.homeFullName.localizedCaseInsensitiveContains(q) ||
+            $0.awayFullName.localizedCaseInsensitiveContains(q) ||
             $0.league.displayName.localizedCaseInsensitiveContains(q)
         }
     }
 
-    private var discoverChannels: [Channel] {
-        switch discoverFilter {
-        case .sports:
-            let base = appState.discoverSportsChannels.isEmpty ? appState.leagueNetworks : appState.discoverSportsChannels
-            return Array(base.prefix(60))
-        case .uhd4k:
-            return Array(appState.discoverUHDChannels.prefix(60))
-        case .favorites:
-            return Array(appState.favoriteChannels.prefix(60))
-        case .all:
-            return Array(appState.filteredChannels.prefix(60))
+    private var categoryLabel: String {
+        selectedGroupName ?? selectedGenre.rawValue
+    }
+
+    private var playlistLabel: String {
+        if let pid = selectedPlaylistID,
+           let match = appState.playlists.first(where: { $0.id.uuidString == pid }) {
+            return match.name
         }
+        return "All Playlists"
+    }
+
+    private var discoverTaskID: String {
+        "\(selectedGenre.rawValue)-\(selectedGroupName ?? "")-\(selectedQuality.rawValue)-\(selectedPlaylistID ?? "")-\(appState.filteredChannels.count)"
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // Top-right My Settings button
                 HStack {
                     Spacer()
                     NuvioSettingsButton {
@@ -45,7 +55,7 @@ struct SearchView: View {
                 Text("Search")
                     .nuvioDisplayTitle()
 
-                // Nuvio Top Rounded Search Input
+                // Top Rounded Search Input
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(FjordTheme.mutedText)
@@ -70,46 +80,116 @@ struct SearchView: View {
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(FjordTheme.border, lineWidth: 1))
 
                 if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    // Nuvio Discover Section (3-Column Poster-Style Channel Grid)
                     Text("Discover")
                         .font(.system(size: 26, weight: .heavy))
                         .tracking(-0.4)
                         .foregroundStyle(.white)
                         .padding(.top, 4)
 
+                    // 3 Real Dropdown Menus (Category + Playlist Groups, Quality, Playlist)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(DiscoverFilter.allCases) { filter in
-                                let active = discoverFilter == filter
+                            // Dropdown 1: Category / Genre + Actual Playlist Groups
+                            Menu {
+                                Section("Categories") {
+                                    ForEach(DiscoverGenre.allCases) { genre in
+                                        Button {
+                                            HapticsManager.selection()
+                                            selectedGroupName = nil
+                                            selectedGenre = genre
+                                        } label: {
+                                            if selectedGroupName == nil && selectedGenre == genre {
+                                                Label(genre.rawValue, systemImage: "checkmark")
+                                            } else {
+                                                Text(genre.rawValue)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !appState.visibleCategorySummaries.isEmpty {
+                                    Section("Your Playlist Groups") {
+                                        ForEach(appState.visibleCategorySummaries.prefix(40)) { group in
+                                            Button {
+                                                HapticsManager.selection()
+                                                selectedGroupName = group.name
+                                            } label: {
+                                                if selectedGroupName == group.name {
+                                                    Label("\(group.name) (\(group.count))", systemImage: "checkmark")
+                                                } else {
+                                                    Text("\(group.name) (\(group.count))")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                dropdownPill(
+                                    title: categoryLabel,
+                                    active: selectedGroupName != nil || selectedGenre != .all
+                                )
+                            }
+
+                            // Dropdown 2: Quality / Saved Filter
+                            Menu {
+                                ForEach(DiscoverQualityFilter.allCases) { q in
+                                    Button {
+                                        HapticsManager.selection()
+                                        selectedQuality = q
+                                    } label: {
+                                        if selectedQuality == q {
+                                            Label(q.rawValue, systemImage: "checkmark")
+                                        } else {
+                                            Text(q.rawValue)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                dropdownPill(
+                                    title: selectedQuality.rawValue,
+                                    active: selectedQuality != .all
+                                )
+                            }
+
+                            // Dropdown 3: Playlist Filter
+                            Menu {
                                 Button {
                                     HapticsManager.selection()
-                                    discoverFilter = filter
+                                    selectedPlaylistID = nil
                                 } label: {
-                                    HStack(spacing: 5) {
-                                        Text(filter.rawValue)
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 9, weight: .bold))
+                                    if selectedPlaylistID == nil {
+                                        Label("All Playlists", systemImage: "checkmark")
+                                    } else {
+                                        Text("All Playlists")
                                     }
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 8)
-                                    .background(active ? FjordTheme.cardElevated : FjordTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(active ? Color.white.opacity(0.55) : FjordTheme.border, lineWidth: 1)
-                                    )
-                                    .foregroundStyle(active ? Color.white : FjordTheme.mutedText)
                                 }
-                                .buttonStyle(.plain)
+
+                                ForEach(appState.playlists.filter { $0.isEnabled }) { pl in
+                                    Button {
+                                        HapticsManager.selection()
+                                        selectedPlaylistID = pl.id.uuidString
+                                    } label: {
+                                        if selectedPlaylistID == pl.id.uuidString {
+                                            Label(pl.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(pl.name)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                dropdownPill(
+                                    title: playlistLabel,
+                                    active: selectedPlaylistID != nil
+                                )
                             }
                         }
                     }
 
                     if discoverChannels.isEmpty {
                         ContentUnavailableView(
-                            "No Channels Yet",
+                            "No Channels Match Filters",
                             systemImage: "tv.slash",
-                            description: Text("Add a playlist in My Settings (top-right gear) to populate Discover.")
+                            description: Text("Try switching Category or Quality above, or add a playlist in My Settings.")
                         )
                         .padding(.vertical, 36)
                     } else {
@@ -153,6 +233,7 @@ struct SearchView: View {
                                 hideScores: appState.hideScores,
                                 isPinned: appState.isEventPinned(event),
                                 hasAlert: appState.scheduledAlertEventIDs.contains(event.id),
+                                gradientStyle: appState.cardGradientStyle,
                                 onToggleAlert: { Task { await appState.toggleKickoffAlert(for: event) } }
                             )
                             .onTapGesture { selectedEvent = event }
@@ -188,16 +269,43 @@ struct SearchView: View {
             .padding(.top, 6)
             .padding(.bottom, 120)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(appState.appTheme.backgroundGradient.ignoresSafeArea())
         .task(id: query) {
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
             matchingChannels = await appState.searchChannelsAsync(query: query, limit: 60)
         }
+        .task(id: discoverTaskID) {
+            discoverChannels = await appState.discoverChannelsAsync(
+                genre: selectedGenre,
+                selectedGroup: selectedGroupName,
+                quality: selectedQuality,
+                playlistID: selectedPlaylistID,
+                limit: 90
+            )
+        }
         .sheet(item: $selectedEvent) { event in
             EventChannelsSheet(event: event)
                 .environmentObject(appState)
         }
+    }
+
+    private func dropdownPill(title: String, active: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .bold))
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 13)
+        .padding(.vertical, 8)
+        .background(active ? FjordTheme.cardElevated : FjordTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(active ? appState.appTheme.accentColor.opacity(0.8) : FjordTheme.border, lineWidth: 1)
+        )
+        .foregroundStyle(active ? Color.white : FjordTheme.mutedText)
     }
 }
 

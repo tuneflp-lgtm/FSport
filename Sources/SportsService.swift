@@ -37,6 +37,14 @@ final class SportsService {
                 title: event.name,
                 homeTeam: home.team.shortDisplayName ?? home.team.displayName,
                 awayTeam: away.team.shortDisplayName ?? away.team.displayName,
+                homeFullName: home.team.displayName,
+                awayFullName: away.team.displayName,
+                homeAbbrev: home.team.abbreviation ?? "",
+                awayAbbrev: away.team.abbreviation ?? "",
+                homeColorHex: home.team.color,
+                awayColorHex: away.team.color,
+                homeAltColorHex: home.team.alternateColor,
+                awayAltColorHex: away.team.alternateColor,
                 homeScore: home.score ?? "0",
                 awayScore: away.score ?? "0",
                 homeLogo: home.team.logo.flatMap { URL(string: $0) },
@@ -300,6 +308,9 @@ final class SportsService {
     private struct ESPNTeam: Decodable {
         let displayName: String
         let shortDisplayName: String?
+        let abbreviation: String?
+        let color: String?
+        let alternateColor: String?
         let logo: String?
     }
 

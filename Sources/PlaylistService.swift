@@ -119,7 +119,8 @@ final class PlaylistService {
                             group: currentGroup.isEmpty ? "Uncategorized" : currentGroup,
                             epgID: currentTvgID,
                             nowPlaying: nil,
-                            userAgent: userAgent
+                            userAgent: userAgent,
+                            playlistID: playlistID
                         )
                     )
                 }
@@ -200,7 +201,8 @@ final class PlaylistService {
                         group: groupName,
                         epgID: stream.epg_channel_id,
                         nowPlaying: nil,
-                        userAgent: ua.isEmpty ? nil : ua
+                        userAgent: ua.isEmpty ? nil : ua,
+                        playlistID: configID
                     )
                 )
             }

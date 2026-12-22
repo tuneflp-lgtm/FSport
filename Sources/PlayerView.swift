@@ -3,142 +3,423 @@ import UIKit
 import AVKit
 import AVFoundation
 import CoreMedia
-#if canImport(MobileVLCKit)
-import MobileVLCKit
-#endif
-
-// MARK: - Seek Request Token
-
-struct PlayerSeekRequest: Equatable {
-    let id = UUID()
-    let deltaSeconds: Double
-}
 
 // MARK: - AirPlay Route Picker Button
 
 struct AirPlayRoutePickerButton: UIViewRepresentable {
+    var accent: UIColor = UIColor(red: 0.16, green: 0.80, blue: 0.44, alpha: 1.0)
+
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
-        picker.activeTintColor = UIColor(red: 0.25, green: 0.82, blue: 1.0, alpha: 1.0)
+        picker.activeTintColor = accent
         picker.tintColor = .white
         picker.prioritizesVideoDevices = true
         return picker
     }
 
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.activeTintColor = accent
+    }
 }
 
-// MARK: - PiP Session Holder (keeps AVPlayer + PiP alive if SwiftUI dismisses while System PiP is active)
+// MARK: - Persistent AVPlayerLayer Container View
 
-@MainActor
-final class PiPRetainer {
-    static let shared = PiPRetainer()
-    var activePlayer: AVPlayer?
-    var activePiPController: AVPictureInPictureController?
-    var onRestorePlayerUI: (() -> Void)?
-    private init() {}
-
-    func retain(player: AVPlayer?, pip: AVPictureInPictureController?) {
-        activePlayer = player
-        activePiPController = pip
+final class PiPPlayerContainerView: UIView {
+    override class var layerClass: AnyClass {
+        AVPlayerLayer.self
     }
 
-    func releaseIfInactive() {
-        if activePiPController?.isPictureInPictureActive != true {
-            activePlayer = nil
-            activePiPController = nil
+    var playerLayer: AVPlayerLayer {
+        layer as! AVPlayerLayer
+    }
+}
+
+// MARK: - Single Shared Persistent AVPlayer Session (Zero Cut / Zero Re-Buffer Across Fullscreen, In-App PiP & Inline)
+
+@MainActor
+final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+    static let shared = PlaybackController()
+
+    let player: AVPlayer = AVPlayer()
+    let playerView: PiPPlayerContainerView = PiPPlayerContainerView()
+    private var pipController: AVPictureInPictureController?
+
+    @Published private(set) var currentChannelID: String?
+    @Published var isPaused: Bool = false
+    @Published var isMuted: Bool = false {
+        didSet { player.isMuted = isMuted }
+    }
+    @Published var aspectMode: VideoAspectMode = .fit {
+        didSet { applyAspectMode() }
+    }
+    @Published private(set) var statusMessage: String? = nil
+    @Published private(set) var isSystemPiPActive: Bool = false
+    @Published private(set) var techInfo: StreamTechInfo = StreamTechInfo()
+    @Published private(set) var audioTracks: [PlayerTrack] = []
+    @Published private(set) var subtitleTracks: [PlayerTrack] = []
+    @Published var selectedAudioTrackID: String? {
+        didSet { applySelectedTracks() }
+    }
+    @Published var selectedSubtitleTrackID: String? {
+        didSet { applySelectedTracks() }
+    }
+
+    var onRestorePlayerUI: (() -> Void)?
+
+    private var audibleGroup: AVMediaSelectionGroup?
+    private var legibleGroup: AVMediaSelectionGroup?
+    private var stallTimer: Timer?
+    private var stallElapsed: Int = 0
+    private var lastURL: URL?
+    private var lastUserAgent: String = ""
+    private var lastBufferSeconds: Double = 10
+    private var lastMinimizeStalling: Bool = true
+    private var lastBufferWhilePaused: Bool = true
+    private var lastAutoReconnectSeconds: Int = 8
+
+    private override init() {
+        super.init()
+        playerView.backgroundColor = .black
+        playerView.playerLayer.player = player
+        playerView.playerLayer.videoGravity = .resizeAspect
+
+        if AVPictureInPictureController.isPictureInPictureSupported() {
+            let pip = AVPictureInPictureController(playerLayer: playerView.playerLayer)
+            pip?.delegate = self
+            pip?.canStartPictureInPictureAutomaticallyFromInline = true
+            self.pipController = pip
+        }
+    }
+
+    func load(
+        channel: Channel,
+        bufferSeconds: Double,
+        minimizeStalling: Bool,
+        bufferWhilePaused: Bool,
+        autoReconnectSeconds: Int,
+        aspectMode: VideoAspectMode,
+        forceReload: Bool = false
+    ) {
+        if !forceReload && currentChannelID == channel.id && player.currentItem != nil {
+            if !isPaused { player.play() }
+            return
+        }
+
+        currentChannelID = channel.id
+        lastURL = channel.streamURL
+        lastUserAgent = channel.userAgent ?? ""
+        lastBufferSeconds = bufferSeconds
+        lastMinimizeStalling = minimizeStalling
+        lastBufferWhilePaused = bufferWhilePaused
+        lastAutoReconnectSeconds = autoReconnectSeconds
+        self.aspectMode = aspectMode
+
+        stallTimer?.invalidate()
+        stallElapsed = 0
+        isPaused = false
+        selectedAudioTrackID = nil
+        selectedSubtitleTrackID = nil
+        techInfo = StreamTechInfo()
+        statusMessage = "Buffering..."
+
+        var options: [String: Any] = [:]
+        if !lastUserAgent.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": lastUserAgent]
+        }
+        let asset = AVURLAsset(url: channel.streamURL, options: options)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = bufferSeconds
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = bufferWhilePaused
+
+        player.automaticallyWaitsToMinimizeStalling = minimizeStalling
+        player.isMuted = isMuted
+        player.replaceCurrentItem(with: item)
+        player.play()
+
+        inspectTracksAndTech(for: asset, channelID: channel.id)
+        startStallMonitor(url: channel.streamURL, options: options)
+    }
+
+    func reconnect() {
+        guard let url = lastURL else { return }
+        stallTimer?.invalidate()
+        stallElapsed = 0
+        statusMessage = "Reconnecting..."
+        var options: [String: Any] = [:]
+        if !lastUserAgent.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": lastUserAgent]
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = lastBufferSeconds
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = lastBufferWhilePaused
+        player.replaceCurrentItem(with: item)
+        player.play()
+        isPaused = false
+        startStallMonitor(url: url, options: options)
+    }
+
+    func togglePlayPause() {
+        isPaused.toggle()
+        if isPaused {
+            player.pause()
+        } else {
+            player.play()
+        }
+    }
+
+    func seekBy(seconds: Double) {
+        let current = player.currentTime()
+        guard current.isNumeric else { return }
+        let targetSec = max(0, CMTimeGetSeconds(current) + seconds)
+        player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600))
+    }
+
+    func setAspectMode(_ mode: VideoAspectMode) {
+        aspectMode = mode
+    }
+
+    private func applyAspectMode() {
+        switch aspectMode {
+        case .fit: playerView.playerLayer.videoGravity = .resizeAspect
+        case .fill: playerView.playerLayer.videoGravity = .resizeAspectFill
+        case .wide16x9: playerView.playerLayer.videoGravity = .resize
+        }
+    }
+
+    func toggleSystemPiP() {
+        guard let pip = pipController else { return }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        } else if pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let pip = self?.pipController, pip.isPictureInPicturePossible, !pip.isPictureInPictureActive else { return }
+                pip.startPictureInPicture()
+            }
+        }
+    }
+
+    func stopSystemPiP() {
+        if pipController?.isPictureInPictureActive == true {
+            pipController?.stopPictureInPicture()
+        }
+    }
+
+    func stop() {
+        stallTimer?.invalidate()
+        stallTimer = nil
+        stopSystemPiP()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        currentChannelID = nil
+        statusMessage = nil
+        isPaused = false
+        techInfo = StreamTechInfo()
+    }
+
+    private func inspectTracksAndTech(for asset: AVURLAsset, channelID: String) {
+        Task { [weak self] in
+            let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible)
+            let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible)
+
+            var info = StreamTechInfo()
+            if let vTrack = (try? await asset.loadTracks(withMediaType: .video))?.first {
+                if let size = try? await vTrack.load(.naturalSize) {
+                    let h = max(abs(size.height), abs(size.width) * 9.0 / 16.0)
+                    if h >= 2000 { info.resolution = "4K" }
+                    else if h >= 1000 { info.resolution = "FHD" }
+                    else if h >= 700 { info.resolution = "HD" }
+                    else if h > 0 { info.resolution = "SD" }
+                }
+                if let fps = try? await vTrack.load(.nominalFrameRate), fps > 1 {
+                    info.fps = "\(Int(round(fps))) FPS"
+                }
+                if let descs = try? await vTrack.load(.formatDescriptions), let first = descs.first {
+                    let sub = CMFormatDescriptionGetMediaSubType(first)
+                    if sub == kCMVideoCodecType_HEVC || sub == kCMVideoCodecType_HEVCWithAlpha {
+                        info.videoCodec = "HEVC"
+                    } else if sub == kCMVideoCodecType_H264 {
+                        info.videoCodec = "H.264"
+                    }
+                }
+            }
+            if let aTrack = (try? await asset.loadTracks(withMediaType: .audio))?.first,
+               let descs = try? await aTrack.load(.formatDescriptions), let first = descs.first {
+                let sub = CMFormatDescriptionGetMediaSubType(first)
+                if sub == kAudioFormatMPEG4AAC { info.audioCodec = "AAC" }
+                else if sub == kAudioFormatAC3 { info.audioCodec = "AC3" }
+                else if sub == kAudioFormatEnhancedAC3 { info.audioCodec = "EAC3" }
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(first)?.pointee {
+                    if asbd.mChannelsPerFrame >= 6 { info.audioChannels = "5.1" }
+                    else if asbd.mChannelsPerFrame == 2 { info.audioChannels = "Stereo" }
+                }
+            }
+
+            await MainActor.run {
+                guard let self, self.currentChannelID == channelID else { return }
+                self.audibleGroup = audioGroup
+                self.legibleGroup = subGroup
+                self.audioTracks = (audioGroup?.options ?? []).enumerated().map { idx, opt in
+                    PlayerTrack(id: "av-a-\(idx)", index: Int32(idx), name: opt.displayName)
+                }
+                self.subtitleTracks = (subGroup?.options ?? []).enumerated().map { idx, opt in
+                    PlayerTrack(id: "av-s-\(idx)", index: Int32(idx), name: opt.displayName)
+                }
+                self.techInfo = info
+            }
+        }
+    }
+
+    private func startStallMonitor(url: URL, options: [String: Any]) {
+        guard lastAutoReconnectSeconds > 0 else { return }
+        stallTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let currentItem = self.player.currentItem else { return }
+                if self.isPaused { return }
+                if currentItem.status == .failed {
+                    self.stallElapsed += 2
+                } else if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                    self.stallElapsed += 1
+                } else if self.player.timeControlStatus == .playing {
+                    self.stallElapsed = 0
+                    if self.statusMessage != nil { self.statusMessage = nil }
+                    return
+                }
+                if self.stallElapsed >= self.lastAutoReconnectSeconds {
+                    self.stallElapsed = 0
+                    self.statusMessage = "Reconnecting..."
+                    let freshAsset = AVURLAsset(url: url, options: options)
+                    let freshItem = AVPlayerItem(asset: freshAsset)
+                    freshItem.preferredForwardBufferDuration = self.lastBufferSeconds
+                    freshItem.canUseNetworkResourcesForLiveStreamingWhilePaused = self.lastBufferWhilePaused
+                    self.player.replaceCurrentItem(with: freshItem)
+                    self.player.play()
+                }
+            }
+        }
+    }
+
+    private func applySelectedTracks() {
+        guard let item = player.currentItem else { return }
+        if let group = audibleGroup, let audioID = selectedAudioTrackID,
+           let idxStr = audioID.split(separator: "-").last,
+           let idx = Int(idxStr), idx < group.options.count {
+            item.select(group.options[idx], in: group)
+        }
+        if let group = legibleGroup {
+            if let subID = selectedSubtitleTrackID,
+               let idxStr = subID.split(separator: "-").last,
+               let idx = Int(idxStr), idx < group.options.count {
+                item.select(group.options[idx], in: group)
+            } else {
+                item.select(nil, in: group)
+            }
+        }
+    }
+
+    // MARK: - AVPictureInPictureControllerDelegate
+
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isSystemPiPActive = true
+        }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isSystemPiPActive = false
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        Task { @MainActor in
+            self.isSystemPiPActive = false
+            self.onRestorePlayerUI?()
+            completionHandler(true)
         }
     }
 }
 
-// MARK: - Fullscreen Player (Level 2 Dual Engine + Fjord Controls + System PiP + In-App PiP + Backup Feeds)
+// MARK: - Persistent Video Host (Reparents the ONE Live AVPlayerLayer — Zero Cut, Zero Re-Buffer!)
+
+struct PersistentVideoHostView: UIViewRepresentable {
+    var aspectMode: VideoAspectMode = .fit
+
+    func makeUIView(context: Context) -> UIView {
+        let host = UIView()
+        host.backgroundColor = .black
+        host.clipsToBounds = true
+        attachSharedPlayer(to: host)
+        return host
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        attachSharedPlayer(to: uiView)
+        switch aspectMode {
+        case .fit: PlaybackController.shared.playerView.playerLayer.videoGravity = .resizeAspect
+        case .fill: PlaybackController.shared.playerView.playerLayer.videoGravity = .resizeAspectFill
+        case .wide16x9: PlaybackController.shared.playerView.playerLayer.videoGravity = .resize
+        }
+    }
+
+    private func attachSharedPlayer(to host: UIView) {
+        let pv = PlaybackController.shared.playerView
+        if pv.superview !== host {
+            pv.removeFromSuperview()
+            pv.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(pv)
+            NSLayoutConstraint.activate([
+                pv.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                pv.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                pv.topAnchor.constraint(equalTo: host.topAnchor),
+                pv.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+            ])
+        }
+    }
+}
+
+// MARK: - Fullscreen Player Overlay (Zero-Buffer Morph from Inline/In-App PiP + AirPlay + Chromecast + Backup Feeds)
 
 struct PlayerView: View {
     @EnvironmentObject var appState: AppState
+    @ObservedObject private var playback = PlaybackController.shared
+    @ObservedObject private var castManager = CastManager.shared
     let channel: Channel
 
-    @State private var activeEngine: PlayerEngine = .avplayer
-    @State private var aspectMode: VideoAspectMode = .fit
-    @State private var isMuted: Bool = false
-    @State private var isPaused: Bool = false
-    @State private var seekRequest: PlayerSeekRequest? = nil
     @State private var showControls: Bool = true
-    @State private var reloadToken: UUID = UUID()
-    @State private var pipToggleTrigger: UUID? = nil
-    @State private var pendingPiPAfterSwitch: Bool = false
-    @State private var isPiPActive: Bool = false
-    @State private var audioTracks: [PlayerTrack] = []
-    @State private var subtitleTracks: [PlayerTrack] = []
-    @State private var selectedAudioTrackID: String?
-    @State private var selectedSubtitleTrackID: String?
     @State private var showTracksSheet: Bool = false
     @State private var showFeedsSheet: Bool = false
-    @State private var statusMessage: String?
-    @State private var techInfo: StreamTechInfo = StreamTechInfo()
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            DualEnginePlayerSurface(
-                channel: channel,
-                engine: activeEngine,
-                aspectMode: aspectMode,
-                isMuted: isMuted,
-                isPaused: isPaused,
-                seekRequest: seekRequest,
-                reloadToken: reloadToken,
-                pipToggleTrigger: pipToggleTrigger,
-                selectedAudioTrackID: selectedAudioTrackID,
-                selectedSubtitleTrackID: selectedSubtitleTrackID,
-                showsNativeControls: false,
-                onTracksLoaded: { audio, subs in
-                    audioTracks = audio
-                    subtitleTracks = subs
-                },
-                onStatusChange: { msg in
-                    statusMessage = msg
-                    if pendingPiPAfterSwitch && msg == nil && activeEngine == .avplayer {
-                        pendingPiPAfterSwitch = false
-                        pipToggleTrigger = UUID()
+            PersistentVideoHostView(aspectMode: playback.aspectMode)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls.toggle()
                     }
-                },
-                onPiPStateChange: { active in
-                    isPiPActive = active
-                },
-                onTechInfoUpdate: { info in
-                    techInfo = info
                 }
-            )
-            .ignoresSafeArea()
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showControls.toggle()
-                }
-            }
 
             if showControls {
                 VStack {
-                    // Top bar (Fjord Style)
+                    // Top bar
                     HStack(spacing: 8) {
-                        // Overflow Menu (3 vertical dots)
                         Menu {
                             Button {
-                                HapticsManager.light()
-                                activeEngine = (activeEngine == .vlc) ? .avplayer : .vlc
-                                reloadToken = UUID()
-                                appState.showToast(activeEngine == .vlc ? "Switched to VLCKit" : "Switched to AVPlayer")
-                            } label: {
-                                Label("Switch Engine (\(activeEngine == .vlc ? "to AVPlayer" : "to VLCKit"))", systemImage: "cpu")
-                            }
-                            Button {
                                 let all = VideoAspectMode.allCases
-                                if let idx = all.firstIndex(of: aspectMode) {
-                                    aspectMode = all[(idx + 1) % all.count]
+                                if let idx = all.firstIndex(of: playback.aspectMode) {
+                                    playback.aspectMode = all[(idx + 1) % all.count]
                                 }
                             } label: {
-                                Label("Aspect Ratio: \(aspectMode.rawValue)", systemImage: "aspectratio")
+                                Label("Aspect Ratio: \(playback.aspectMode.rawValue)", systemImage: "aspectratio")
                             }
                             Button {
                                 showTracksSheet = true
@@ -146,11 +427,12 @@ struct PlayerView: View {
                                 Label("Audio & Subtitles", systemImage: "captions.bubble")
                             }
                             Button {
-                                reloadToken = UUID()
+                                playback.reconnect()
                             } label: {
                                 Label("Reconnect Stream", systemImage: "arrow.clockwise")
                             }
                             Button {
+                                HapticsManager.light()
                                 appState.isPlayerExpanded = false
                                 appState.isInAppPiP = false
                                 appState.isMultiViewPresented = true
@@ -183,7 +465,7 @@ struct PlayerView: View {
                                 if let ev = appState.activeEvent {
                                     Text("\(ev.awayTeam) vs \(ev.homeTeam)")
                                         .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(FjordTheme.iceCyan)
+                                        .foregroundStyle(appState.appTheme.secondaryAccent)
                                         .lineLimit(1)
                                 } else {
                                     Text(channel.group)
@@ -191,10 +473,10 @@ struct PlayerView: View {
                                         .foregroundStyle(Color.white.opacity(0.75))
                                         .lineLimit(1)
                                 }
-                                if let statusMessage {
+                                if let statusMessage = playback.statusMessage {
                                     Text("• \(statusMessage)")
                                         .font(.caption2.bold())
-                                        .foregroundStyle(FjordTheme.iceCyan)
+                                        .foregroundStyle(appState.appTheme.secondaryAccent)
                                 }
                             }
                         }
@@ -204,6 +486,7 @@ struct PlayerView: View {
                         // In-Player Backup Feeds Switcher
                         if appState.activeEventFeeds.count > 1 {
                             Button {
+                                HapticsManager.light()
                                 showFeedsSheet = true
                             } label: {
                                 HStack(spacing: 4) {
@@ -220,15 +503,23 @@ struct PlayerView: View {
                             .buttonStyle(.plain)
                         }
 
-                        // AirPlay Button
-                        AirPlayRoutePickerButton()
+                        // Chromecast Button
+                        CastRouteButton(tint: castManager.isConnected ? UIColor(appState.appTheme.accentColor) : .white)
                             .frame(width: 34, height: 34)
                             .background(Color.black.opacity(0.45), in: Circle())
 
-                        // In-App Floating PiP (minimize while browsing F Sport)
+                        // AirPlay Button
+                        AirPlayRoutePickerButton(accent: UIColor(appState.appTheme.accentColor))
+                            .frame(width: 34, height: 34)
+                            .background(Color.black.opacity(0.45), in: Circle())
+
+                        // In-App Floating PiP (Instant, Zero Re-Buffer!)
                         Button {
-                            appState.isInAppPiP = true
-                            appState.isPlayerExpanded = false
+                            HapticsManager.light()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                appState.isInAppPiP = true
+                                appState.isPlayerExpanded = false
+                            }
                         } label: {
                             Image(systemName: "rectangle.inset.bottomright.filled")
                                 .font(.subheadline.weight(.semibold))
@@ -238,19 +529,14 @@ struct PlayerView: View {
                         }
                         .buttonStyle(.plain)
 
-                        // Native System PiP (watch outside the app)
+                        // Native System PiP
                         Button {
-                            if activeEngine == .vlc {
-                                activeEngine = .avplayer
-                                pendingPiPAfterSwitch = true
-                                reloadToken = UUID()
-                            } else {
-                                pipToggleTrigger = UUID()
-                            }
+                            HapticsManager.light()
+                            playback.toggleSystemPiP()
                         } label: {
-                            Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                            Image(systemName: playback.isSystemPiPActive ? "pip.exit" : "pip.enter")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isPiPActive ? FjordTheme.iceCyan : Color.white)
+                                .foregroundStyle(playback.isSystemPiPActive ? appState.appTheme.accentColor : Color.white)
                                 .frame(width: 34, height: 34)
                                 .background(Color.black.opacity(0.45), in: Circle())
                         }
@@ -258,8 +544,11 @@ struct PlayerView: View {
 
                         // Close / Minimize to In-App PiP
                         Button {
-                            appState.isInAppPiP = true
-                            appState.isPlayerExpanded = false
+                            HapticsManager.light()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                appState.isInAppPiP = true
+                                appState.isPlayerExpanded = false
+                            }
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.subheadline.bold())
@@ -280,7 +569,7 @@ struct PlayerView: View {
                     // Center Playback Controls (-10s / Play-Pause / +10s)
                     HStack(spacing: 36) {
                         Button {
-                            seekRequest = PlayerSeekRequest(deltaSeconds: -10)
+                            playback.seekBy(seconds: -10)
                         } label: {
                             Image(systemName: "gobackward.10")
                                 .font(.system(size: 22, weight: .semibold))
@@ -291,9 +580,9 @@ struct PlayerView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            isPaused.toggle()
+                            playback.togglePlayPause()
                         } label: {
-                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                            Image(systemName: playback.isPaused ? "play.fill" : "pause.fill")
                                 .font(.system(size: 28, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 64, height: 64)
@@ -302,7 +591,7 @@ struct PlayerView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            seekRequest = PlayerSeekRequest(deltaSeconds: 10)
+                            playback.seekBy(seconds: 10)
                         } label: {
                             Image(systemName: "goforward.10")
                                 .font(.system(size: 22, weight: .semibold))
@@ -315,12 +604,12 @@ struct PlayerView: View {
 
                     Spacer()
 
-                    // Bottom Bar: Waveform/Mute + LIVE pill + Tech Badges + Engine pill
+                    // Bottom Bar: Mute + LIVE pill + Tech Badges + Aspect Ratio pill
                     HStack(spacing: 10) {
                         Button {
-                            isMuted.toggle()
+                            playback.isMuted.toggle()
                         } label: {
-                            Image(systemName: isMuted ? "speaker.slash.fill" : "waveform")
+                            Image(systemName: playback.isMuted ? "speaker.slash.fill" : "waveform")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(.white)
                                 .frame(width: 36, height: 36)
@@ -338,7 +627,7 @@ struct PlayerView: View {
                         .padding(.vertical, 6)
                         .background(Color.black.opacity(0.55), in: Capsule())
 
-                        let badges = techInfo.badges(fallbackChannelName: channel.name)
+                        let badges = playback.techInfo.badges(fallbackChannelName: channel.name)
                         if !badges.isEmpty {
                             HStack(spacing: 5) {
                                 ForEach(badges.prefix(4), id: \.self) { badge in
@@ -355,12 +644,12 @@ struct PlayerView: View {
                         Spacer()
 
                         Button {
-                            HapticsManager.light()
-                            activeEngine = (activeEngine == .vlc) ? .avplayer : .vlc
-                            reloadToken = UUID()
-                            appState.showToast(activeEngine == .vlc ? "Switched to VLCKit" : "Switched to AVPlayer")
+                            let all = VideoAspectMode.allCases
+                            if let idx = all.firstIndex(of: playback.aspectMode) {
+                                playback.aspectMode = all[(idx + 1) % all.count]
+                            }
                         } label: {
-                            Text(activeEngine == .vlc ? "VLC" : "AVP")
+                            Text(playback.aspectMode.rawValue)
                                 .font(.caption2.bold())
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 10)
@@ -381,32 +670,26 @@ struct PlayerView: View {
             DragGesture(minimumDistance: 40)
                 .onEnded { value in
                     if value.translation.height > 80 {
-                        appState.isInAppPiP = true
-                        appState.isPlayerExpanded = false
+                        HapticsManager.light()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            appState.isInAppPiP = true
+                            appState.isPlayerExpanded = false
+                        }
                     }
                 }
         )
         .onAppear {
-            activeEngine = appState.resolvedEngine(for: channel)
-            aspectMode = appState.defaultAspectMode
-            PiPRetainer.shared.onRestorePlayerUI = {
+            playback.onRestorePlayerUI = {
+                appState.isInAppPiP = false
                 appState.isPlayerExpanded = true
             }
         }
-        .onChange(of: channel.id) { _, _ in
-            activeEngine = appState.resolvedEngine(for: channel)
-            selectedAudioTrackID = nil
-            selectedSubtitleTrackID = nil
-            isPaused = false
-            techInfo = StreamTechInfo()
-            reloadToken = UUID()
-        }
         .sheet(isPresented: $showTracksSheet) {
             TrackSelectionSheet(
-                audioTracks: audioTracks,
-                subtitleTracks: subtitleTracks,
-                selectedAudioID: $selectedAudioTrackID,
-                selectedSubtitleID: $selectedSubtitleTrackID
+                audioTracks: playback.audioTracks,
+                subtitleTracks: playback.subtitleTracks,
+                selectedAudioID: $playback.selectedAudioTrackID,
+                selectedSubtitleID: $playback.selectedSubtitleTrackID
             )
             .presentationDetents([.medium])
         }
@@ -418,18 +701,13 @@ struct PlayerView: View {
     }
 }
 
-// MARK: - Draggable In-App Floating PiP Video Window (Watch While Browsing Any Tab)
+// MARK: - Draggable In-App Floating PiP Video Window (Uses Shared Persistent AVPlayer — Zero Cut, Zero Double PiP!)
 
 struct InAppPiPOverlayView: View {
     @EnvironmentObject var appState: AppState
+    @ObservedObject private var playback = PlaybackController.shared
     let channel: Channel
 
-    @State private var activeEngine: PlayerEngine = .avplayer
-    @State private var isMuted: Bool = false
-    @State private var isPaused: Bool = false
-    @State private var reloadToken = UUID()
-    @State private var pipToggleTrigger: UUID? = nil
-    @State private var pendingPiP: Bool = false
     @State private var showOverlayControls: Bool = true
     @State private var positionOffset: CGSize = .zero
     @GestureState private var dragDelta: CGSize = .zero
@@ -441,24 +719,9 @@ struct InAppPiPOverlayView: View {
         ZStack {
             Color.black
 
-            DualEnginePlayerSurface(
-                channel: channel,
-                engine: activeEngine,
-                aspectMode: .fill,
-                isMuted: isMuted,
-                isPaused: isPaused,
-                reloadToken: reloadToken,
-                pipToggleTrigger: pipToggleTrigger,
-                showsNativeControls: false,
-                onStatusChange: { msg in
-                    if pendingPiP && msg == nil && activeEngine == .avplayer {
-                        pendingPiP = false
-                        pipToggleTrigger = UUID()
-                    }
-                }
-            )
+            PersistentVideoHostView(aspectMode: .fill)
 
-            if showOverlayControls {
+            if showOverlayControls && !playback.isSystemPiPActive {
                 VStack {
                     HStack(spacing: 6) {
                         Text(appState.displayName(for: channel))
@@ -467,6 +730,7 @@ struct InAppPiPOverlayView: View {
                             .lineLimit(1)
                         Spacer()
                         Button {
+                            HapticsManager.light()
                             appState.activeChannel = nil
                             appState.isInAppPiP = false
                         } label: {
@@ -484,9 +748,9 @@ struct InAppPiPOverlayView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            isPaused.toggle()
+                            playback.togglePlayPause()
                         } label: {
-                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                            Image(systemName: playback.isPaused ? "play.fill" : "pause.fill")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 26, height: 26)
@@ -495,9 +759,9 @@ struct InAppPiPOverlayView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            isMuted.toggle()
+                            playback.isMuted.toggle()
                         } label: {
-                            Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            Image(systemName: playback.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 26, height: 26)
@@ -509,13 +773,8 @@ struct InAppPiPOverlayView: View {
 
                         // Pop out to System iOS PiP
                         Button {
-                            if activeEngine == .vlc {
-                                activeEngine = .avplayer
-                                pendingPiP = true
-                                reloadToken = UUID()
-                            } else {
-                                pipToggleTrigger = UUID()
-                            }
+                            HapticsManager.light()
+                            playback.toggleSystemPiP()
                         } label: {
                             Image(systemName: "pip.enter")
                                 .font(.system(size: 11, weight: .bold))
@@ -525,11 +784,13 @@ struct InAppPiPOverlayView: View {
                         }
                         .buttonStyle(.plain)
 
-                        // Expand back to Fullscreen
+                        // Expand back to Fullscreen (Zero Buffer!)
                         Button {
                             HapticsManager.light()
-                            appState.isInAppPiP = false
-                            appState.isPlayerExpanded = true
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                appState.isInAppPiP = false
+                                appState.isPlayerExpanded = true
+                            }
                         } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 .font(.system(size: 11, weight: .bold))
@@ -554,9 +815,12 @@ struct InAppPiPOverlayView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(FjordTheme.electricBlue, lineWidth: 1.6)
+                .stroke(appState.appTheme.accentColor, lineWidth: 1.6)
         )
         .shadow(color: Color.black.opacity(0.65), radius: 14, y: 6)
+        // Hide visual box when System PiP is active so you NEVER see 2 PiP windows!
+        .opacity(playback.isSystemPiPActive ? 0.01 : 1.0)
+        .allowsHitTesting(!playback.isSystemPiPActive)
         .offset(
             x: positionOffset.width + dragDelta.width,
             y: positionOffset.height + dragDelta.height
@@ -574,21 +838,15 @@ struct InAppPiPOverlayView: View {
                 .onEnded { value in
                     positionOffset.width += value.translation.width
                     positionOffset.height += value.translation.height
-                    // Keep floating window within sensible bounds
                     positionOffset.width = min(max(positionOffset.width, -160), 24)
                     positionOffset.height = min(max(positionOffset.height, -520), 20)
                 }
         )
         .onAppear {
-            activeEngine = appState.resolvedEngine(for: channel)
-            PiPRetainer.shared.onRestorePlayerUI = {
+            playback.onRestorePlayerUI = {
                 appState.isInAppPiP = false
                 appState.isPlayerExpanded = true
             }
-        }
-        .onChange(of: channel.id) { _, _ in
-            activeEngine = appState.resolvedEngine(for: channel)
-            reloadToken = UUID()
         }
     }
 }
@@ -607,6 +865,7 @@ struct BackupFeedsSheet: View {
                     ForEach(appState.activeEventFeeds) { feed in
                         let isCurrent = feed.id == currentChannel.id
                         Button {
+                            HapticsManager.light()
                             appState.play(feed, expand: true, forEvent: appState.activeEvent)
                             dismiss()
                         } label: {
@@ -614,7 +873,7 @@ struct BackupFeedsSheet: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(appState.displayName(for: feed))
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(isCurrent ? FjordTheme.iceCyan : Color.white)
+                                        .foregroundStyle(isCurrent ? appState.appTheme.accentColor : Color.white)
                                     HStack(spacing: 6) {
                                         Text(feed.group)
                                             .font(.caption2)
@@ -622,20 +881,20 @@ struct BackupFeedsSheet: View {
                                         ForEach(appState.qualityBadges(for: feed), id: \.self) { badge in
                                             Text(badge)
                                                 .font(.system(size: 9, weight: .bold))
-                                                .foregroundStyle(FjordTheme.iceCyan)
+                                                .foregroundStyle(.white)
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
-                                                .background(FjordTheme.electricBlue.opacity(0.22), in: Capsule())
+                                                .background(appState.appTheme.accentColor.opacity(0.28), in: Capsule())
                                         }
                                     }
                                 }
                                 Spacer()
                                 if isCurrent {
                                     Image(systemName: "waveform")
-                                        .foregroundStyle(FjordTheme.iceCyan)
+                                        .foregroundStyle(appState.appTheme.accentColor)
                                 } else {
                                     Image(systemName: "play.circle.fill")
-                                        .foregroundStyle(FjordTheme.electricBlue)
+                                        .foregroundStyle(appState.appTheme.accentColor)
                                 }
                             }
                         }
@@ -652,696 +911,10 @@ struct BackupFeedsSheet: View {
     }
 }
 
-// MARK: - Reusable Inline / Multi-View Dual Engine Surface
-
-struct DualEnginePlayerSurface: View {
-    @EnvironmentObject var appState: AppState
-    let channel: Channel
-    let engine: PlayerEngine
-    let aspectMode: VideoAspectMode
-    let isMuted: Bool
-    var isPaused: Bool = false
-    var seekRequest: PlayerSeekRequest? = nil
-    let reloadToken: UUID
-    var pipToggleTrigger: UUID? = nil
-    var selectedAudioTrackID: String? = nil
-    var selectedSubtitleTrackID: String? = nil
-    var showsNativeControls: Bool = false
-    var onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)? = nil
-    var onStatusChange: ((String?) -> Void)? = nil
-    var onPiPStateChange: ((Bool) -> Void)? = nil
-    var onTechInfoUpdate: ((StreamTechInfo) -> Void)? = nil
-
-    var body: some View {
-        Group {
-            if engine == .vlc {
-                #if canImport(MobileVLCKit)
-                VLCPlayerRepresentable(
-                    url: channel.streamURL,
-                    userAgent: channel.userAgent ?? "",
-                    bufferMilliseconds: appState.bufferPreset.vlcMilliseconds,
-                    proxyURL: appState.proxyConfig.formattedURL,
-                    autoReconnectSeconds: appState.autoReconnectSeconds,
-                    isMuted: isMuted,
-                    isPaused: isPaused,
-                    seekRequest: seekRequest,
-                    reloadToken: reloadToken,
-                    selectedAudioTrackID: selectedAudioTrackID,
-                    selectedSubtitleTrackID: selectedSubtitleTrackID,
-                    onTracksLoaded: onTracksLoaded,
-                    onStatusChange: onStatusChange,
-                    onTechInfoUpdate: onTechInfoUpdate
-                )
-                #else
-                AVPlayerLayerRepresentable(
-                    url: channel.streamURL,
-                    userAgent: channel.userAgent ?? "",
-                    bufferSeconds: Double(appState.bufferPreset.rawValue),
-                    minimizeStalling: appState.minimizeStalling,
-                    bufferWhilePaused: appState.bufferWhilePaused,
-                    autoReconnectSeconds: appState.autoReconnectSeconds,
-                    aspectMode: aspectMode,
-                    isMuted: isMuted,
-                    isPaused: isPaused,
-                    seekRequest: seekRequest,
-                    reloadToken: reloadToken,
-                    pipToggleTrigger: pipToggleTrigger,
-                    selectedAudioTrackID: selectedAudioTrackID,
-                    selectedSubtitleTrackID: selectedSubtitleTrackID,
-                    onTracksLoaded: onTracksLoaded,
-                    onStatusChange: onStatusChange,
-                    onPiPStateChange: onPiPStateChange,
-                    onTechInfoUpdate: onTechInfoUpdate
-                )
-                #endif
-            } else {
-                AVPlayerLayerRepresentable(
-                    url: channel.streamURL,
-                    userAgent: channel.userAgent ?? "",
-                    bufferSeconds: Double(appState.bufferPreset.rawValue),
-                    minimizeStalling: appState.minimizeStalling,
-                    bufferWhilePaused: appState.bufferWhilePaused,
-                    autoReconnectSeconds: appState.autoReconnectSeconds,
-                    aspectMode: aspectMode,
-                    isMuted: isMuted,
-                    isPaused: isPaused,
-                    seekRequest: seekRequest,
-                    reloadToken: reloadToken,
-                    pipToggleTrigger: pipToggleTrigger,
-                    selectedAudioTrackID: selectedAudioTrackID,
-                    selectedSubtitleTrackID: selectedSubtitleTrackID,
-                    onTracksLoaded: onTracksLoaded,
-                    onStatusChange: onStatusChange,
-                    onPiPStateChange: onPiPStateChange,
-                    onTechInfoUpdate: onTechInfoUpdate
-                )
-            }
-        }
-        .modifier(AspectModeContainerModifier(aspectMode: aspectMode, applyAtSwiftUILayer: engine == .vlc))
-    }
-}
-
-private struct AspectModeContainerModifier: ViewModifier {
-    let aspectMode: VideoAspectMode
-    let applyAtSwiftUILayer: Bool
-
-    func body(content: Content) -> some View {
-        if !applyAtSwiftUILayer {
-            content
-        } else {
-            switch aspectMode {
-            case .fit:
-                content.aspectRatio(16.0 / 9.0, contentMode: .fit)
-            case .fill:
-                content.aspectRatio(16.0 / 9.0, contentMode: .fill).clipped()
-            case .wide16x9:
-                content.aspectRatio(16.0 / 9.0, contentMode: .fit)
-            }
-        }
-    }
-}
-
-// MARK: - Custom AVPlayerLayer UIView for Reliable Portrait & Landscape PiP
-
-final class PiPPlayerContainerView: UIView {
-    override class var layerClass: AnyClass {
-        AVPlayerLayer.self
-    }
-
-    var playerLayer: AVPlayerLayer {
-        layer as! AVPlayerLayer
-    }
-}
-
-struct AVPlayerLayerRepresentable: UIViewRepresentable {
-    let url: URL
-    let userAgent: String
-    let bufferSeconds: Double
-    let minimizeStalling: Bool
-    let bufferWhilePaused: Bool
-    let autoReconnectSeconds: Int
-    let aspectMode: VideoAspectMode
-    let isMuted: Bool
-    let isPaused: Bool
-    let seekRequest: PlayerSeekRequest?
-    let reloadToken: UUID
-    let pipToggleTrigger: UUID?
-    let selectedAudioTrackID: String?
-    let selectedSubtitleTrackID: String?
-    let onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?
-    let onStatusChange: ((String?) -> Void)?
-    let onPiPStateChange: ((Bool) -> Void)?
-    let onTechInfoUpdate: ((StreamTechInfo) -> Void)?
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> PiPPlayerContainerView {
-        let view = PiPPlayerContainerView()
-        view.backgroundColor = .black
-        context.coordinator.attach(to: view, onPiPStateChange: onPiPStateChange)
-        context.coordinator.loadStream(
-            url: url,
-            userAgent: userAgent,
-            bufferSeconds: bufferSeconds,
-            minimizeStalling: minimizeStalling,
-            bufferWhilePaused: bufferWhilePaused,
-            autoReconnectSeconds: autoReconnectSeconds,
-            isMuted: isMuted,
-            reloadToken: reloadToken,
-            onTracksLoaded: onTracksLoaded,
-            onStatusChange: onStatusChange,
-            onTechInfoUpdate: onTechInfoUpdate
-        )
-        return view
-    }
-
-    func updateUIView(_ uiView: PiPPlayerContainerView, context: Context) {
-        switch aspectMode {
-        case .fit: uiView.playerLayer.videoGravity = .resizeAspect
-        case .fill: uiView.playerLayer.videoGravity = .resizeAspectFill
-        case .wide16x9: uiView.playerLayer.videoGravity = .resize
-        }
-        context.coordinator.player?.isMuted = isMuted
-        context.coordinator.setPaused(isPaused)
-        context.coordinator.applySelectedTracks(audioID: selectedAudioTrackID, subtitleID: selectedSubtitleTrackID)
-
-        if let req = seekRequest, req.id != context.coordinator.lastSeekID {
-            context.coordinator.lastSeekID = req.id
-            context.coordinator.seekBy(seconds: req.deltaSeconds)
-        }
-
-        if context.coordinator.currentURL != url || context.coordinator.currentReloadToken != reloadToken {
-            context.coordinator.loadStream(
-                url: url,
-                userAgent: userAgent,
-                bufferSeconds: bufferSeconds,
-                minimizeStalling: minimizeStalling,
-                bufferWhilePaused: bufferWhilePaused,
-                autoReconnectSeconds: autoReconnectSeconds,
-                isMuted: isMuted,
-                reloadToken: reloadToken,
-                onTracksLoaded: onTracksLoaded,
-                onStatusChange: onStatusChange,
-                onTechInfoUpdate: onTechInfoUpdate
-            )
-        }
-
-        if let trigger = pipToggleTrigger, trigger != context.coordinator.lastPiPTrigger {
-            context.coordinator.lastPiPTrigger = trigger
-            context.coordinator.togglePiP()
-        }
-    }
-
-    static func dismantleUIView(_ uiView: PiPPlayerContainerView, coordinator: Coordinator) {
-        coordinator.teardown()
-    }
-
-    final class Coordinator: NSObject, AVPictureInPictureControllerDelegate {
-        weak var containerView: PiPPlayerContainerView?
-        var player: AVPlayer?
-        var pipController: AVPictureInPictureController?
-        var currentURL: URL?
-        var currentReloadToken: UUID?
-        var lastPiPTrigger: UUID?
-        var lastSeekID: UUID?
-        private var lastPaused: Bool = false
-        private var onPiPStateChange: ((Bool) -> Void)?
-        private var stallTimer: Timer?
-        private var stallElapsed: Int = 0
-        private var audibleGroup: AVMediaSelectionGroup?
-        private var legibleGroup: AVMediaSelectionGroup?
-        private var lastAudioID: String?
-        private var lastSubtitleID: String?
-
-        func attach(to view: PiPPlayerContainerView, onPiPStateChange: ((Bool) -> Void)?) {
-            self.containerView = view
-            self.onPiPStateChange = onPiPStateChange
-            let avPlayer = AVPlayer()
-            self.player = avPlayer
-            view.playerLayer.player = avPlayer
-            view.playerLayer.videoGravity = .resizeAspect
-
-            if AVPictureInPictureController.isPictureInPictureSupported() {
-                let pip = AVPictureInPictureController(playerLayer: view.playerLayer)
-                pip?.delegate = self
-                pip?.canStartPictureInPictureAutomaticallyFromInline = true
-                self.pipController = pip
-            }
-        }
-
-        func setPaused(_ paused: Bool) {
-            guard paused != lastPaused else { return }
-            lastPaused = paused
-            if paused {
-                player?.pause()
-            } else {
-                player?.play()
-            }
-        }
-
-        func seekBy(seconds: Double) {
-            guard let av = player else { return }
-            let current = av.currentTime()
-            guard current.isNumeric else { return }
-            let targetSec = max(0, CMTimeGetSeconds(current) + seconds)
-            let target = CMTime(seconds: targetSec, preferredTimescale: 600)
-            av.seek(to: target)
-        }
-
-        func togglePiP() {
-            guard let pip = pipController else { return }
-            if pip.isPictureInPictureActive {
-                pip.stopPictureInPicture()
-            } else if pip.isPictureInPicturePossible {
-                pip.startPictureInPicture()
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    guard let pip = self?.pipController, pip.isPictureInPicturePossible, !pip.isPictureInPictureActive else { return }
-                    pip.startPictureInPicture()
-                }
-            }
-        }
-
-        func loadStream(
-            url: URL,
-            userAgent: String,
-            bufferSeconds: Double,
-            minimizeStalling: Bool,
-            bufferWhilePaused: Bool,
-            autoReconnectSeconds: Int,
-            isMuted: Bool,
-            reloadToken: UUID,
-            onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?,
-            onStatusChange: ((String?) -> Void)?,
-            onTechInfoUpdate: ((StreamTechInfo) -> Void)?
-        ) {
-            stallTimer?.invalidate()
-            stallElapsed = 0
-            lastPaused = false
-            currentURL = url
-            currentReloadToken = reloadToken
-
-            var options: [String: Any] = [:]
-            if !userAgent.isEmpty {
-                options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": userAgent]
-            }
-            let asset = AVURLAsset(url: url, options: options)
-            let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = bufferSeconds
-            item.canUseNetworkResourcesForLiveStreamingWhilePaused = bufferWhilePaused
-
-            let avPlayer = player ?? AVPlayer()
-            avPlayer.automaticallyWaitsToMinimizeStalling = minimizeStalling
-            avPlayer.isMuted = isMuted
-            avPlayer.replaceCurrentItem(with: item)
-            player = avPlayer
-            containerView?.playerLayer.player = avPlayer
-            avPlayer.play()
-
-            DispatchQueue.main.async { onStatusChange?("Buffering...") }
-
-            Task { [weak self] in
-                let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible)
-                let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible)
-
-                var info = StreamTechInfo()
-                if let vTrack = (try? await asset.loadTracks(withMediaType: .video))?.first {
-                    if let size = try? await vTrack.load(.naturalSize) {
-                        let h = max(abs(size.height), abs(size.width) * 9.0 / 16.0)
-                        if h >= 2000 { info.resolution = "4K" }
-                        else if h >= 1000 { info.resolution = "FHD" }
-                        else if h >= 700 { info.resolution = "HD" }
-                        else if h > 0 { info.resolution = "SD" }
-                    }
-                    if let fps = try? await vTrack.load(.nominalFrameRate), fps > 1 {
-                        info.fps = "\(Int(round(fps))) FPS"
-                    }
-                    if let descs = try? await vTrack.load(.formatDescriptions), let first = descs.first {
-                        let sub = CMFormatDescriptionGetMediaSubType(first)
-                        if sub == kCMVideoCodecType_HEVC || sub == kCMVideoCodecType_HEVCWithAlpha {
-                            info.videoCodec = "HEVC"
-                        } else if sub == kCMVideoCodecType_H264 {
-                            info.videoCodec = "H.264"
-                        }
-                    }
-                }
-                if let aTrack = (try? await asset.loadTracks(withMediaType: .audio))?.first,
-                   let descs = try? await aTrack.load(.formatDescriptions), let first = descs.first {
-                    let sub = CMFormatDescriptionGetMediaSubType(first)
-                    if sub == kAudioFormatMPEG4AAC { info.audioCodec = "AAC" }
-                    else if sub == kAudioFormatAC3 { info.audioCodec = "AC3" }
-                    else if sub == kAudioFormatEnhancedAC3 { info.audioCodec = "EAC3" }
-                    if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(first)?.pointee {
-                        if asbd.mChannelsPerFrame >= 6 { info.audioChannels = "5.1" }
-                        else if asbd.mChannelsPerFrame == 2 { info.audioChannels = "Stereo" }
-                    }
-                }
-
-                await MainActor.run {
-                    self?.audibleGroup = audioGroup
-                    self?.legibleGroup = subGroup
-                    let aTracks = (audioGroup?.options ?? []).enumerated().map { idx, opt in
-                        PlayerTrack(id: "av-a-\(idx)", index: Int32(idx), name: opt.displayName)
-                    }
-                    let sTracks = (subGroup?.options ?? []).enumerated().map { idx, opt in
-                        PlayerTrack(id: "av-s-\(idx)", index: Int32(idx), name: opt.displayName)
-                    }
-                    onTracksLoaded?(aTracks, sTracks)
-                    onTechInfoUpdate?(info)
-                }
-            }
-
-            if autoReconnectSeconds > 0 {
-                stallTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                    guard let self, let av = self.player, let currentItem = av.currentItem else { return }
-                    if self.lastPaused { return }
-                    if currentItem.status == .failed {
-                        self.stallElapsed += 2
-                    } else if av.timeControlStatus == .waitingToPlayAtSpecifiedRate {
-                        self.stallElapsed += 1
-                    } else if av.timeControlStatus == .playing {
-                        if self.stallElapsed > 0 {
-                            self.stallElapsed = 0
-                        }
-                        DispatchQueue.main.async { onStatusChange?(nil) }
-                        return
-                    }
-
-                    if self.stallElapsed >= autoReconnectSeconds {
-                        self.stallElapsed = 0
-                        DispatchQueue.main.async { onStatusChange?("Reconnecting...") }
-                        let freshAsset = AVURLAsset(url: url, options: options)
-                        let freshItem = AVPlayerItem(asset: freshAsset)
-                        freshItem.preferredForwardBufferDuration = bufferSeconds
-                        freshItem.canUseNetworkResourcesForLiveStreamingWhilePaused = bufferWhilePaused
-                        av.replaceCurrentItem(with: freshItem)
-                        av.play()
-                    }
-                }
-            }
-        }
-
-        func applySelectedTracks(audioID: String?, subtitleID: String?) {
-            guard let item = player?.currentItem else { return }
-            if audioID != lastAudioID {
-                lastAudioID = audioID
-                if let group = audibleGroup, let audioID,
-                   let idxStr = audioID.split(separator: "-").last,
-                   let idx = Int(idxStr), idx < group.options.count {
-                    item.select(group.options[idx], in: group)
-                }
-            }
-            if subtitleID != lastSubtitleID {
-                lastSubtitleID = subtitleID
-                if let group = legibleGroup {
-                    if let subtitleID,
-                       let idxStr = subtitleID.split(separator: "-").last,
-                       let idx = Int(idxStr), idx < group.options.count {
-                        item.select(group.options[idx], in: group)
-                    } else {
-                        item.select(nil, in: group)
-                    }
-                }
-            }
-        }
-
-        // MARK: - AVPictureInPictureControllerDelegate
-
-        func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-            Task { @MainActor [weak self] in
-                PiPRetainer.shared.retain(player: self?.player, pip: pictureInPictureController)
-                self?.onPiPStateChange?(true)
-            }
-        }
-
-        func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-            Task { @MainActor [weak self] in
-                self?.onPiPStateChange?(false)
-                PiPRetainer.shared.releaseIfInactive()
-            }
-        }
-
-        func pictureInPictureController(
-            _ pictureInPictureController: AVPictureInPictureController,
-            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
-        ) {
-            Task { @MainActor in
-                PiPRetainer.shared.onRestorePlayerUI?()
-                completionHandler(true)
-            }
-        }
-
-        func teardown() {
-            stallTimer?.invalidate()
-            stallTimer = nil
-            if pipController?.isPictureInPictureActive == true {
-                Task { @MainActor [weak self] in
-                    PiPRetainer.shared.retain(player: self?.player, pip: self?.pipController)
-                }
-                return
-            }
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
-        }
-    }
-}
-
-// MARK: - Level 2 MobileVLCKit Representable
-
-#if canImport(MobileVLCKit)
-struct VLCPlayerRepresentable: UIViewRepresentable {
-    let url: URL
-    let userAgent: String
-    let bufferMilliseconds: Int
-    let proxyURL: String?
-    let autoReconnectSeconds: Int
-    let isMuted: Bool
-    let isPaused: Bool
-    let seekRequest: PlayerSeekRequest?
-    let reloadToken: UUID
-    let selectedAudioTrackID: String?
-    let selectedSubtitleTrackID: String?
-    let onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?
-    let onStatusChange: ((String?) -> Void)?
-    let onTechInfoUpdate: ((StreamTechInfo) -> Void)?
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .black
-        context.coordinator.attach(to: view)
-        context.coordinator.loadStream(
-            url: url,
-            userAgent: userAgent,
-            bufferMilliseconds: bufferMilliseconds,
-            proxyURL: proxyURL,
-            autoReconnectSeconds: autoReconnectSeconds,
-            isMuted: isMuted,
-            reloadToken: reloadToken,
-            onTracksLoaded: onTracksLoaded,
-            onStatusChange: onStatusChange,
-            onTechInfoUpdate: onTechInfoUpdate
-        )
-        return view
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.setMuted(isMuted)
-        context.coordinator.setPaused(isPaused)
-        context.coordinator.applySelectedTracks(audioID: selectedAudioTrackID, subtitleID: selectedSubtitleTrackID)
-
-        if let req = seekRequest, req.id != context.coordinator.lastSeekID {
-            context.coordinator.lastSeekID = req.id
-            context.coordinator.seekBy(seconds: req.deltaSeconds)
-        }
-
-        if context.coordinator.currentURL != url || context.coordinator.currentReloadToken != reloadToken {
-            context.coordinator.loadStream(
-                url: url,
-                userAgent: userAgent,
-                bufferMilliseconds: bufferMilliseconds,
-                proxyURL: proxyURL,
-                autoReconnectSeconds: autoReconnectSeconds,
-                isMuted: isMuted,
-                reloadToken: reloadToken,
-                onTracksLoaded: onTracksLoaded,
-                onStatusChange: onStatusChange,
-                onTechInfoUpdate: onTechInfoUpdate
-            )
-        }
-    }
-
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.teardown()
-    }
-
-    final class Coordinator {
-        let vlcPlayer = VLCMediaPlayer()
-        var currentURL: URL?
-        var currentReloadToken: UUID?
-        var lastSeekID: UUID?
-        private var lastPaused: Bool = false
-        private var monitorTimer: Timer?
-        private var stallElapsed: Int = 0
-        private var tracksReported = false
-        private var lastAudioID: String?
-        private var lastSubtitleID: String?
-
-        func attach(to view: UIView) {
-            vlcPlayer.drawable = view
-        }
-
-        func setMuted(_ muted: Bool) {
-            vlcPlayer.audio?.volume = muted ? 0 : 100
-        }
-
-        func setPaused(_ paused: Bool) {
-            guard paused != lastPaused else { return }
-            lastPaused = paused
-            if paused {
-                vlcPlayer.pause()
-            } else {
-                vlcPlayer.play()
-            }
-        }
-
-        func seekBy(seconds: Double) {
-            let delta = Int32(seconds)
-            if delta < 0 {
-                vlcPlayer.jumpBackward(abs(delta))
-            } else if delta > 0 {
-                vlcPlayer.jumpForward(delta)
-            }
-        }
-
-        func loadStream(
-            url: URL,
-            userAgent: String,
-            bufferMilliseconds: Int,
-            proxyURL: String?,
-            autoReconnectSeconds: Int,
-            isMuted: Bool,
-            reloadToken: UUID,
-            onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?,
-            onStatusChange: ((String?) -> Void)?,
-            onTechInfoUpdate: ((StreamTechInfo) -> Void)?
-        ) {
-            monitorTimer?.invalidate()
-            stallElapsed = 0
-            tracksReported = false
-            lastPaused = false
-            currentURL = url
-            currentReloadToken = reloadToken
-
-            vlcPlayer.stop()
-            let optionalMedia: VLCMedia? = VLCMedia(url: url)
-            guard let media = optionalMedia else { return }
-            media.addOption(":network-caching=\(bufferMilliseconds)")
-            media.addOption(":live-caching=\(bufferMilliseconds)")
-            media.addOption(":http-reconnect=true")
-            media.addOption(":clock-jitter=0")
-            if !userAgent.isEmpty {
-                media.addOption(":http-user-agent=\(userAgent)")
-            }
-            if let proxyURL {
-                media.addOption(":http-proxy=\(proxyURL)")
-            }
-
-            vlcPlayer.media = media
-            vlcPlayer.play()
-            setMuted(isMuted)
-
-            DispatchQueue.main.async { onStatusChange?("VLC Buffering...") }
-
-            monitorTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                if self.lastPaused { return }
-                let state = self.vlcPlayer.state
-                if state == .playing {
-                    self.stallElapsed = 0
-                    DispatchQueue.main.async { onStatusChange?(nil) }
-                    if !self.tracksReported {
-                        self.tracksReported = true
-                        self.reportTracksAndInfo(onTracksLoaded: onTracksLoaded, onTechInfoUpdate: onTechInfoUpdate)
-                    }
-                } else if state == .error || state == .ended || state == .buffering || state == .opening {
-                    if autoReconnectSeconds > 0 {
-                        self.stallElapsed += (state == .error || state == .ended) ? 2 : 1
-                        if self.stallElapsed >= autoReconnectSeconds {
-                            self.stallElapsed = 0
-                            DispatchQueue.main.async { onStatusChange?("VLC Reconnecting...") }
-                            self.vlcPlayer.stop()
-                            self.vlcPlayer.play()
-                        }
-                    }
-                }
-            }
-        }
-
-        private func reportTracksAndInfo(
-            onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?,
-            onTechInfoUpdate: ((StreamTechInfo) -> Void)?
-        ) {
-            let aNames = (vlcPlayer.audioTrackNames as? [String]) ?? []
-            let aIndexes = (vlcPlayer.audioTrackIndexes as? [NSNumber])?.map { $0.int32Value } ?? []
-            let audioTracks = zip(aIndexes, aNames).filter { $0.0 >= 0 }.map { idx, name in
-                PlayerTrack(id: "vlc-a-\(idx)", index: idx, name: name)
-            }
-
-            let sNames = (vlcPlayer.videoSubTitlesNames as? [String]) ?? []
-            let sIndexes = (vlcPlayer.videoSubTitlesIndexes as? [NSNumber])?.map { $0.int32Value } ?? []
-            let subTracks = zip(sIndexes, sNames).filter { $0.0 >= 0 }.map { idx, name in
-                PlayerTrack(id: "vlc-s-\(idx)", index: idx, name: name)
-            }
-
-            var info = StreamTechInfo()
-            let size = vlcPlayer.videoSize
-            if size.height >= 2000 { info.resolution = "4K" }
-            else if size.height >= 1000 { info.resolution = "FHD" }
-            else if size.height >= 700 { info.resolution = "HD" }
-            else if size.height > 0 { info.resolution = "SD" }
-            info.videoCodec = "VLC"
-
-            DispatchQueue.main.async {
-                onTracksLoaded?(audioTracks, subTracks)
-                onTechInfoUpdate?(info)
-            }
-        }
-
-        func applySelectedTracks(audioID: String?, subtitleID: String?) {
-            if audioID != lastAudioID {
-                lastAudioID = audioID
-                if let audioID, let raw = audioID.split(separator: "-").last, let idx = Int32(raw) {
-                    vlcPlayer.currentAudioTrackIndex = idx
-                }
-            }
-            if subtitleID != lastSubtitleID {
-                lastSubtitleID = subtitleID
-                if let subtitleID, let raw = subtitleID.split(separator: "-").last, let idx = Int32(raw) {
-                    vlcPlayer.currentVideoSubTitleIndex = idx
-                } else {
-                    vlcPlayer.currentVideoSubTitleIndex = -1
-                }
-            }
-        }
-
-        func teardown() {
-            monitorTimer?.invalidate()
-            monitorTimer = nil
-            vlcPlayer.stop()
-        }
-    }
-}
-#endif
-
 // MARK: - Audio & Subtitle Track Sheet
 
 struct TrackSelectionSheet: View {
+    @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     let audioTracks: [PlayerTrack]
     let subtitleTracks: [PlayerTrack]
@@ -1365,7 +938,7 @@ struct TrackSelectionSheet: View {
                                     Text(track.name)
                                     Spacer()
                                     if selectedAudioID == track.id {
-                                        Image(systemName: "checkmark").foregroundStyle(FjordTheme.electricBlue)
+                                        Image(systemName: "checkmark").foregroundStyle(appState.appTheme.accentColor)
                                     }
                                 }
                             }
@@ -1382,7 +955,7 @@ struct TrackSelectionSheet: View {
                             Text("Off")
                             Spacer()
                             if selectedSubtitleID == nil {
-                                Image(systemName: "checkmark").foregroundStyle(FjordTheme.electricBlue)
+                                Image(systemName: "checkmark").foregroundStyle(appState.appTheme.accentColor)
                             }
                         }
                     }
@@ -1395,7 +968,7 @@ struct TrackSelectionSheet: View {
                                 Text(track.name)
                                 Spacer()
                                 if selectedSubtitleID == track.id {
-                                    Image(systemName: "checkmark").foregroundStyle(FjordTheme.electricBlue)
+                                    Image(systemName: "checkmark").foregroundStyle(appState.appTheme.accentColor)
                                 }
                             }
                         }
@@ -1412,7 +985,62 @@ struct TrackSelectionSheet: View {
     }
 }
 
-// MARK: - 2-Screen & 4-Screen Quad Multi-View Player
+// MARK: - Standalone Lightweight AVPlayer Surface for 2-Screen & 4-Screen Quad Multi-View
+
+struct MultiViewAVPlayerSurface: UIViewRepresentable {
+    let channel: Channel
+    let bufferSeconds: Double
+    let isMuted: Bool
+    let reloadToken: UUID
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> PiPPlayerContainerView {
+        let view = PiPPlayerContainerView()
+        view.backgroundColor = .black
+        let av = AVPlayer()
+        av.isMuted = isMuted
+        view.playerLayer.player = av
+        view.playerLayer.videoGravity = .resizeAspect
+        context.coordinator.player = av
+        context.coordinator.load(channel: channel, bufferSeconds: bufferSeconds, reloadToken: reloadToken)
+        return view
+    }
+
+    func updateUIView(_ uiView: PiPPlayerContainerView, context: Context) {
+        context.coordinator.player?.isMuted = isMuted
+        if context.coordinator.lastChannelID != channel.id || context.coordinator.lastReloadToken != reloadToken {
+            context.coordinator.load(channel: channel, bufferSeconds: bufferSeconds, reloadToken: reloadToken)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PiPPlayerContainerView, coordinator: Coordinator) {
+        coordinator.player?.pause()
+        coordinator.player?.replaceCurrentItem(with: nil)
+    }
+
+    final class Coordinator {
+        var player: AVPlayer?
+        var lastChannelID: String?
+        var lastReloadToken: UUID?
+
+        func load(channel: Channel, bufferSeconds: Double, reloadToken: UUID) {
+            lastChannelID = channel.id
+            lastReloadToken = reloadToken
+            var options: [String: Any] = [:]
+            if let ua = channel.userAgent, !ua.isEmpty {
+                options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": ua]
+            }
+            let asset = AVURLAsset(url: channel.streamURL, options: options)
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = bufferSeconds
+            player?.replaceCurrentItem(with: item)
+            player?.play()
+        }
+    }
+}
+
+// MARK: - 2-Screen & 4-Screen Quad Multi-View Player (Pure Hardware-Decoded AVPlayer)
 
 struct MultiViewPlayerView: View {
     @EnvironmentObject var appState: AppState
@@ -1429,7 +1057,7 @@ struct MultiViewPlayerView: View {
             let isLandscape = geo.size.width > geo.size.height
 
             ZStack {
-                FjordTheme.canvas.ignoresSafeArea()
+                Color.black.ignoresSafeArea()
 
                 VStack(spacing: 8) {
                     HStack(spacing: 10) {
@@ -1451,11 +1079,10 @@ struct MultiViewPlayerView: View {
                         Text(isQuadMode ? "QUAD 4-SCREEN" : "DUAL 2-SCREEN")
                             .font(.caption2.bold())
                             .tracking(1.2)
-                            .foregroundStyle(FjordTheme.iceCyan)
+                            .foregroundStyle(appState.appTheme.secondaryAccent)
 
                         Spacer()
 
-                        // Toggle 2-Screen vs 4-Screen Quad Grid
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 isQuadMode.toggle()
@@ -1470,7 +1097,7 @@ struct MultiViewPlayerView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.22), in: Capsule())
+                            .background(appState.appTheme.accentColor.opacity(0.85), in: Capsule())
                         }
                         .buttonStyle(.plain)
 
@@ -1524,6 +1151,7 @@ struct MultiViewPlayerView: View {
             }
         }
         .onAppear {
+            PlaybackController.shared.player.pause()
             if appState.multiViewChannels[0] == nil {
                 appState.multiViewChannels[0] = appState.activeChannel
             }
@@ -1532,6 +1160,11 @@ struct MultiViewPlayerView: View {
             }
             if appState.multiViewChannels[2] != nil || appState.multiViewChannels[3] != nil {
                 isQuadMode = true
+            }
+        }
+        .onDisappear {
+            if appState.activeChannel != nil && !PlaybackController.shared.isPaused {
+                PlaybackController.shared.player.play()
             }
         }
         .sheet(isPresented: Binding(get: { pickerSlot != nil }, set: { if !$0 { pickerSlot = nil } })) {
@@ -1578,19 +1211,17 @@ struct MultiViewPlayerView: View {
             Color.black
 
             if let channel {
-                DualEnginePlayerSurface(
+                MultiViewAVPlayerSurface(
                     channel: channel,
-                    engine: appState.resolvedEngine(for: channel),
-                    aspectMode: appState.defaultAspectMode,
+                    bufferSeconds: Double(appState.bufferPreset.rawValue),
                     isMuted: !isFocused,
-                    reloadToken: reloadTokens[slot],
-                    showsNativeControls: false
+                    reloadToken: reloadTokens[slot]
                 )
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "plus.tv")
                         .font(isQuadMode ? .title2 : .largeTitle)
-                        .foregroundStyle(FjordTheme.electricBlue)
+                        .foregroundStyle(appState.appTheme.accentColor)
                     Text("Pick Screen \(slot + 1)")
                         .font(.caption.bold())
                         .foregroundStyle(.white)
@@ -1604,7 +1235,7 @@ struct MultiViewPlayerView: View {
                 HStack(spacing: 4) {
                     Image(systemName: isFocused ? "speaker.wave.2.fill" : "speaker.slash.fill")
                         .font(.caption2)
-                        .foregroundStyle(isFocused ? FjordTheme.iceCyan : Color.secondary)
+                        .foregroundStyle(isFocused ? appState.appTheme.accentColor : Color.secondary)
                     Text(channel.map { appState.displayName(for: $0) } ?? "Screen \(slot + 1)")
                         .font(.caption2.bold())
                         .foregroundStyle(.white)
@@ -1624,7 +1255,7 @@ struct MultiViewPlayerView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(FjordTheme.electricBlue.opacity(0.85), in: Capsule())
+                        .background(appState.appTheme.accentColor.opacity(0.85), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -1633,7 +1264,7 @@ struct MultiViewPlayerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isFocused ? FjordTheme.electricBlue : FjordTheme.border, lineWidth: isFocused ? 2 : 1)
+                .stroke(isFocused ? appState.appTheme.accentColor : FjordTheme.border, lineWidth: isFocused ? 2 : 1)
         )
         .onTapGesture {
             focusedSlot = slot
