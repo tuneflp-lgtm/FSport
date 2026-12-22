@@ -1019,7 +1019,7 @@ struct NuvioMyTeamsHeroCard: View {
         if gradientStyle == .minimal { return (FjordTheme.card, FjordTheme.card) }
         let pair = ClubColorDirectory.matchColors(
             for: event,
-            fallbackPair: (ClubRGB(r: 0.14, g: 0.22, blue: 0.42), ClubRGB(r: 0.36, g: 0.10, blue: 0.14))
+            fallbackPair: (ClubRGB(r: 0.14, g: 0.22, b: 0.42), ClubRGB(r: 0.36, g: 0.10, b: 0.14))
         )
         let alpha: Double = (gradientStyle == .teamColors) ? 0.72 : 0.38
         return (pair.0.opacity(alpha), pair.1.opacity(alpha))
@@ -1171,7 +1171,7 @@ struct NuvioAllEventsHeroCard: View {
         if gradientStyle == .minimal { return (FjordTheme.card, FjordTheme.card) }
         let pair = ClubColorDirectory.matchColors(
             for: event,
-            fallbackPair: (ClubRGB(r: 0.36, g: 0.28, blue: 0.06), ClubRGB(r: 0.08, g: 0.18, blue: 0.38))
+            fallbackPair: (ClubRGB(r: 0.36, g: 0.28, b: 0.06), ClubRGB(r: 0.08, g: 0.18, b: 0.38))
         )
         let alpha: Double = (gradientStyle == .teamColors) ? 0.78 : 0.40
         return (pair.0.opacity(alpha), pair.1.opacity(alpha))
