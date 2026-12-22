@@ -120,3 +120,4 @@ jobs:
             --title "F Sport Build #${{ github.run_number }}" \
             --notes "Unsigned Pure AVPlayer + Chromecast IPA build from commit ${{ github.sha }}." \
             --latest
+
