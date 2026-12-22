@@ -697,7 +697,7 @@ struct NuvioGradientMatchCard: View {
             }
         }
         .padding(14)
-        .background(
+        .background {
             ZStack {
                 FjordTheme.card
                 LinearGradient(
@@ -710,9 +710,9 @@ struct NuvioGradientMatchCard: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-            },
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(
