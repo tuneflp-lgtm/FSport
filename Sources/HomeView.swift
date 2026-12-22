@@ -72,7 +72,7 @@ struct HomeView: View {
                 if !appState.recentChannels.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Continue Watching")
-                            .font(.title3.bold())
+                            .font(NuvioTypography.sectionHeader)
                             .foregroundStyle(.white)
                             .padding(.horizontal)
 
@@ -99,7 +99,7 @@ struct HomeView: View {
                 // Saved / Pinned Channels Shelf
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Saved Channels")
-                        .font(.title3.bold())
+                        .font(NuvioTypography.sectionHeader)
                         .foregroundStyle(.white)
                         .padding(.horizontal)
 
@@ -180,19 +180,16 @@ struct FeaturedMatchHeroSlide: View {
     let onPrimaryAction: () -> Void
     let onDetailsTap: () -> Void
 
-    private static let heroPalettes: [(Color, Color)] = [
-        (Color(red: 0.14, green: 0.22, blue: 0.42), Color(red: 0.36, green: 0.10, blue: 0.14)),
-        (Color(red: 0.28, green: 0.12, blue: 0.34), Color(red: 0.10, green: 0.18, blue: 0.28)),
-        (Color(red: 0.34, green: 0.20, blue: 0.08), Color(red: 0.14, green: 0.12, blue: 0.22)),
-        (Color(red: 0.08, green: 0.26, blue: 0.26), Color(red: 0.22, green: 0.12, blue: 0.16))
+    private static let heroPalettes: [(ClubRGB, ClubRGB)] = [
+        (ClubRGB(r: 0.14, g: 0.22, b: 0.48), ClubRGB(r: 0.42, g: 0.10, b: 0.16)),
+        (ClubRGB(r: 0.30, g: 0.12, b: 0.38), ClubRGB(r: 0.10, g: 0.20, b: 0.34)),
+        (ClubRGB(r: 0.38, g: 0.22, b: 0.08), ClubRGB(r: 0.14, g: 0.14, b: 0.26)),
+        (ClubRGB(r: 0.08, g: 0.30, b: 0.28), ClubRGB(r: 0.26, g: 0.12, b: 0.18))
     ]
 
     private var gradientPair: (Color, Color) {
         let idx = abs((event.awayTeam + event.homeTeam).hashValue) % Self.heroPalettes.count
-        let fallback = Self.heroPalettes[idx]
-        let away = Color.clubColor(primaryHex: event.awayColorHex, alternateHex: event.awayAltColorHex, fallback: fallback.0)
-        let home = Color.clubColor(primaryHex: event.homeColorHex, alternateHex: event.homeAltColorHex, fallback: fallback.1)
-        return (away, home)
+        return ClubColorDirectory.matchColors(for: event, fallbackPair: Self.heroPalettes[idx])
     }
 
     private var metaLine: String {

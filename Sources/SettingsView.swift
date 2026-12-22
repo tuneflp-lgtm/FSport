@@ -136,10 +136,10 @@ struct SettingsHubRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.subheadline.weight(.bold))
+                    .font(NuvioTypography.rowTitle)
                     .foregroundStyle(.white)
                 Text(subtitle)
-                    .font(.caption)
+                    .font(NuvioTypography.rowSubtitle)
                     .foregroundStyle(FjordTheme.mutedText)
                     .lineLimit(2)
             }

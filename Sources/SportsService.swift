@@ -4,6 +4,35 @@ final class SportsService {
     static let shared = SportsService()
     private init() {}
 
+    /// Robust UTC parser for ESPN timestamps (ESPN frequently omits seconds: "2026-12-23T00:00Z")
+    private static func parseESPNDate(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let posix = Locale(identifier: "en_US_POSIX")
+        let utc = TimeZone(secondsFromGMT: 0)
+
+        let formats = [
+            "yyyy-MM-dd'T'HH:mm'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mmZZZZZ",
+            "yyyy-MM-dd'T'HH:mm:ssZZZZZ"
+        ]
+        let df = DateFormatter()
+        df.locale = posix
+        df.timeZone = utc
+        for fmt in formats {
+            df.dateFormat = fmt
+            if let d = df.date(from: trimmed) {
+                return d
+            }
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: trimmed) { return d }
+        let isoBasic = ISO8601DateFormatter()
+        return isoBasic.date(from: trimmed)
+    }
+
     func fetchEvents(for league: SportLeague, date: Date = Date()) async throws -> [SportEvent] {
         let df = DateFormatter()
         df.calendar = Calendar(identifier: .gregorian)
@@ -16,10 +45,6 @@ final class SportsService {
         let (data, _) = try await URLSession.shared.data(from: url)
         let decoded = try JSONDecoder().decode(ESPNScoreboardResponse.self, from: data)
 
-        let isoFormatter = ISO8601DateFormatter()
-        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let fallbackFormatter = ISO8601DateFormatter()
-
         return decoded.events.compactMap { event in
             guard let comp = event.competitions.first,
                   let home = comp.competitors.first(where: { $0.homeAway == "home" }) ?? comp.competitors.first,
@@ -27,7 +52,7 @@ final class SportsService {
                 return nil
             }
 
-            let parsedDate = isoFormatter.date(from: event.date) ?? fallbackFormatter.date(from: event.date) ?? date
+            let parsedDate = Self.parseESPNDate(event.date) ?? date
             let state = SportEvent.EventState(rawValue: event.status.type.state) ?? .pre
             let networks = comp.broadcasts?.flatMap { $0.names } ?? []
 
@@ -47,6 +72,8 @@ final class SportsService {
                 awayAltColorHex: away.team.alternateColor,
                 homeScore: home.score ?? "0",
                 awayScore: away.score ?? "0",
+                homeRecord: home.records?.first?.summary ?? "",
+                awayRecord: away.records?.first?.summary ?? "",
                 homeLogo: home.team.logo.flatMap { URL(string: $0) },
                 awayLogo: away.team.logo.flatMap { URL(string: $0) },
                 statusText: event.status.type.shortDetail,
@@ -71,6 +98,43 @@ final class SportsService {
         }
         var seen = Set<String>()
         return combined.filter { seen.insert($0.id).inserted }
+    }
+
+    /// Fetch official team list for "Pick your teams" in the Following tab
+    func fetchTeams(for league: SportLeague) async -> [ESPNTeamInfo] {
+        let urlString = "https://site.api.espn.com/apis/site/v2/sports/\(league.sportPath)/\(league.rawValue)/teams?limit=100"
+        guard let url = URL(string: urlString) else { return [] }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let sports = root["sports"] as? [[String: Any]],
+                  let leaguesArr = sports.first?["leagues"] as? [[String: Any]],
+                  let teamsArr = leaguesArr.first?["teams"] as? [[String: Any]] else {
+                return []
+            }
+            return teamsArr.compactMap { wrapper -> ESPNTeamInfo? in
+                guard let t = wrapper["team"] as? [String: Any],
+                      let id = t["id"] as? String,
+                      let displayName = t["displayName"] as? String else { return nil }
+                let shortName = (t["shortDisplayName"] as? String) ?? displayName
+                let color = t["color"] as? String
+                var logoURL: URL? = nil
+                if let logos = t["logos"] as? [[String: Any]], let href = logos.first?["href"] as? String {
+                    logoURL = URL(string: href)
+                }
+                return ESPNTeamInfo(
+                    id: "\(league.rawValue)-\(id)",
+                    name: displayName,
+                    shortName: shortName,
+                    league: league,
+                    logoURL: logoURL,
+                    colorHex: color
+                )
+            }
+            .sorted { $0.shortName < $1.shortName }
+        } catch {
+            return []
+        }
     }
 
     func fetchStandings(for league: SportLeague) async throws -> [StandingGroup] {
@@ -98,7 +162,6 @@ final class SportsService {
             return MatchSummary(eventID: event.id, stats: [], keyEvents: [], lineups: [], venue: nil)
         }
 
-        // Venue
         var venueName: String?
         if let gameInfo = root["gameInfo"] as? [String: Any],
            let venue = gameInfo["venue"] as? [String: Any],
@@ -106,11 +169,9 @@ final class SportsService {
             venueName = fullName
         }
 
-        // 1. Boxscore Team Statistics
         var statsRows: [MatchStatRow] = []
         if let boxscore = root["boxscore"] as? [String: Any],
            let teams = boxscore["teams"] as? [[String: Any]], teams.count >= 2 {
-            // Match away/home order against event team names if possible
             var awayStats = (teams[0]["statistics"] as? [[String: Any]]) ?? []
             var homeStats = (teams[1]["statistics"] as? [[String: Any]]) ?? []
             if let t0 = teams[0]["team"] as? [String: Any],
@@ -134,7 +195,6 @@ final class SportsService {
             }
         }
 
-        // 2. Key Events / Timeline (Soccer keyEvents or US Sports scoringPlays)
         var timeline: [MatchKeyEvent] = []
         if let keyEvents = root["keyEvents"] as? [[String: Any]] {
             for (idx, item) in keyEvents.enumerated() {
@@ -174,7 +234,6 @@ final class SportsService {
             }
         }
 
-        // 3. Lineups / Rosters
         var teamLineups: [TeamLineup] = []
         if let rosters = root["rosters"] as? [[String: Any]] {
             for (rIdx, rosterObj) in rosters.enumerated() {
@@ -236,7 +295,10 @@ final class SportsService {
                 let stats = (item["stats"] as? [[String: Any]]) ?? []
                 func statValue(_ names: [String]) -> String {
                     for target in names {
-                        if let found = stats.first(where: { ($0["name"] as? String)?.lowercased() == target.lowercased() || ($0["abbreviation"] as? String)?.lowercased() == target.lowercased() }) {
+                        if let found = stats.first(where: {
+                            ($0["name"] as? String)?.lowercased() == target.lowercased() ||
+                            ($0["abbreviation"] as? String)?.lowercased() == target.lowercased()
+                        }) {
                             if let disp = found["displayValue"] as? String, !disp.isEmpty { return disp }
                             if let val = found["value"] as? NSNumber { return val.stringValue }
                         }
@@ -247,21 +309,42 @@ final class SportsService {
                 let rankStr = statValue(["rank", "playoffSeed"])
                 let rankInt = Int(rankStr) ?? (idx + 1)
 
+                let winsVal = statValue(["wins", "W"])
+                let lossesVal = statValue(["losses", "L"])
+                let drawsVal = statValue(["ties", "draws", "T", "D", "otLosses", "OTL"])
+                var playedVal = statValue(["gamesPlayed", "GP"])
+                if playedVal == "-", let w = Int(winsVal), let l = Int(lossesVal) {
+                    let d = Int(drawsVal) ?? 0
+                    playedVal = "\(w + l + d)"
+                }
+
+                let winPctVal = statValue(["winPercent", "PCT"])
+                let gbVal = statValue(["gamesBehind", "GB"])
+                let ptsVal = statValue(["points", "PTS"])
+                let diffVal = statValue(["pointDifferential", "differential", "GD", "DIFF"])
+
                 return StandingEntry(
                     id: "\(nodeName)-\(teamName)-\(idx)",
                     rank: rankInt,
                     teamName: teamName,
                     teamLogo: logoURL,
-                    played: statValue(["gamesPlayed", "GP"]),
-                    wins: statValue(["wins", "W"]),
-                    drawsOrTies: statValue(["ties", "draws", "T", "D", "otLosses"]),
-                    losses: statValue(["losses", "L"]),
-                    diff: statValue(["pointDifferential", "differential", "GD", "DIFF"]),
-                    pointsOrPct: statValue(["points", "PTS", "winPercent", "PCT"])
+                    played: playedVal,
+                    wins: winsVal,
+                    drawsOrTies: drawsVal,
+                    losses: lossesVal,
+                    diff: diffVal,
+                    pointsOrPct: ptsVal != "-" ? ptsVal : winPctVal,
+                    winPct: winPctVal,
+                    gamesBehind: gbVal
                 )
             }
-            if !parsed.isEmpty {
-                groups.append(StandingGroup(id: "\(nodeName)-\(groups.count)", name: nodeName, entries: parsed))
+            // ALWAYS sort ascending by rank (#1 at the top!)
+            let sortedEntries = parsed.sorted { a, b in
+                if a.rank != b.rank { return a.rank < b.rank }
+                return a.teamName < b.teamName
+            }
+            if !sortedEntries.isEmpty {
+                groups.append(StandingGroup(id: "\(nodeName)-\(groups.count)", name: nodeName, entries: sortedEntries))
             }
         }
 
@@ -299,9 +382,14 @@ final class SportsService {
         let broadcasts: [ESPNBroadcast]?
     }
 
+    private struct ESPNRecord: Decodable {
+        let summary: String?
+    }
+
     private struct ESPNCompetitor: Decodable {
         let homeAway: String
         let score: String?
+        let records: [ESPNRecord]?
         let team: ESPNTeam
     }
 

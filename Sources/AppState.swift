@@ -170,14 +170,42 @@ final class AppState: ObservableObject {
     @Published var scheduledAlertEventIDs: Set<String> = [] {
         didSet { UserDefaults.standard.set(Array(scheduledAlertEventIDs), forKey: "scheduledAlertEventIDs") }
     }
+    @Published var pinnedTeamsOrder: [String] = ["Man United"] {
+        didSet { UserDefaults.standard.set(pinnedTeamsOrder, forKey: "pinnedTeamsOrder") }
+    }
+    @Published var excludedTitles: [String] = [] {
+        didSet { UserDefaults.standard.set(excludedTitles, forKey: "excludedTitles") }
+    }
+    @Published var manualNetworkOverrides: [String: String] = [:] {
+        didSet { UserDefaults.standard.set(manualNetworkOverrides, forKey: "manualNetworkOverrides") }
+    }
+    @Published var teamLogoCache: [String: String] = [:] {
+        didSet { UserDefaults.standard.set(teamLogoCache, forKey: "teamLogoCache") }
+    }
+    @Published var teamLeagueCache: [String: String] = [:] {
+        didSet { UserDefaults.standard.set(teamLeagueCache, forKey: "teamLeagueCache") }
+    }
+    @Published var allEventsBoard: [SportEvent] = [] {
+        didSet {
+            cacheTeamMetadata(from: allEventsBoard)
+            scheduleEventMatching()
+        }
+    }
+    @Published var isLoadingAllEventsBoard: Bool = false
 
     @Published var selectedLeague: SportLeague = .premierLeague
     @Published var selectedDayOffset: Int = 0
     @Published var sportEvents: [SportEvent] = [] {
-        didSet { scheduleEventMatching() }
+        didSet {
+            cacheTeamMetadata(from: sportEvents)
+            scheduleEventMatching()
+        }
     }
     @Published var allFavoriteEvents: [SportEvent] = [] {
-        didSet { scheduleEventMatching() }
+        didSet {
+            cacheTeamMetadata(from: allFavoriteEvents)
+            scheduleEventMatching()
+        }
     }
     @Published var standingsGroups: [StandingGroup] = []
     @Published var isLoadingChannels: Bool = false
@@ -244,7 +272,7 @@ final class AppState: ObservableObject {
     var allKnownEvents: [SportEvent] {
         var seen = Set<String>()
         var combined: [SportEvent] = []
-        for ev in allFavoriteEvents + sportEvents {
+        for ev in allFavoriteEvents + allEventsBoard + sportEvents {
             if seen.insert(ev.id).inserted {
                 combined.append(ev)
             }
@@ -628,12 +656,140 @@ final class AppState: ObservableObject {
         }
     }
 
-    func togglePinnedTeam(_ team: String) {
+    func togglePinnedTeam(_ team: String, logoURL: URL? = nil, leagueName: String? = nil) {
         if pinnedTeams.contains(team) {
             pinnedTeams.remove(team)
+            pinnedTeamsOrder.removeAll { $0.caseInsensitiveCompare(team) == .orderedSame }
         } else {
             pinnedTeams.insert(team)
+            if !pinnedTeamsOrder.contains(where: { $0.caseInsensitiveCompare(team) == .orderedSame }) {
+                pinnedTeamsOrder.append(team)
+            }
+            if let logoURL { teamLogoCache[team.lowercased()] = logoURL.absoluteString }
+            if let leagueName { teamLeagueCache[team.lowercased()] = leagueName }
         }
+    }
+
+    func movePinnedTeam(_ team: String, up: Bool) {
+        guard let idx = pinnedTeamsOrder.firstIndex(of: team) else { return }
+        let target = up ? idx - 1 : idx + 1
+        guard target >= 0 && target < pinnedTeamsOrder.count else { return }
+        pinnedTeamsOrder.swapAt(idx, target)
+    }
+
+    func moveFavoriteLeague(_ league: SportLeague, up: Bool) {
+        guard let idx = favoriteLeagues.firstIndex(of: league) else { return }
+        let target = up ? idx - 1 : idx + 1
+        guard target >= 0 && target < favoriteLeagues.count else { return }
+        favoriteLeagues.swapAt(idx, target)
+    }
+
+    func addExcludedTitle(_ keyword: String) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !excludedTitles.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            excludedTitles.append(trimmed)
+        }
+    }
+
+    func removeExcludedTitle(_ keyword: String) {
+        excludedTitles.removeAll { $0 == keyword }
+    }
+
+    func isEventExcluded(_ event: SportEvent) -> Bool {
+        guard !excludedTitles.isEmpty else { return false }
+        let hay = "\(event.title) \(event.awayTeam) \(event.homeTeam) \(event.league.displayName)".lowercased()
+        return excludedTitles.contains { hay.contains($0.lowercased()) }
+    }
+
+    func setManualNetworkOverride(networkID: String, channelID: String?) {
+        if let channelID {
+            manualNetworkOverrides[networkID] = channelID
+        } else {
+            manualNetworkOverrides.removeValue(forKey: networkID)
+        }
+    }
+
+    func matchedChannels(forNetwork def: SportsNetworkDefinition) -> [Channel] {
+        var results: [Channel] = []
+        if let overrideID = manualNetworkOverrides[def.id],
+           let ch = channelsByID[overrideID] {
+            results.append(ch)
+        }
+        let phrases = def.matchPhrases
+        let auto = indexedFilteredChannels.filter { item in
+            if results.contains(where: { $0.id == item.channel.id }) { return false }
+            let hay = item.haystackLower
+            return phrases.contains { hay.contains($0) }
+        }
+        let sorted = qualityPriorityEnabled
+            ? auto.sorted { $0.qualityScore > $1.qualityScore }
+            : auto
+        results.append(contentsOf: sorted.map { $0.channel })
+        return results
+    }
+
+    func cachedLogoURL(forTeam team: String) -> URL? {
+        if let str = teamLogoCache[team.lowercased()], let url = URL(string: str) {
+            return url
+        }
+        for (k, v) in teamLogoCache where k.contains(team.lowercased()) || team.lowercased().contains(k) {
+            if let url = URL(string: v) { return url }
+        }
+        return nil
+    }
+
+    func cachedLeagueName(forTeam team: String) -> String {
+        if let name = teamLeagueCache[team.lowercased()], !name.isEmpty { return name }
+        for (k, v) in teamLeagueCache where k.contains(team.lowercased()) || team.lowercased().contains(k) {
+            if !v.isEmpty { return v }
+        }
+        return "Followed Team"
+    }
+
+    private func cacheTeamMetadata(from events: [SportEvent]) {
+        var logoUpdates: [String: String] = [:]
+        var leagueUpdates: [String: String] = [:]
+        for ev in events {
+            if let url = ev.homeLogo?.absoluteString {
+                logoUpdates[ev.homeTeam.lowercased()] = url
+                logoUpdates[ev.homeFullName.lowercased()] = url
+            }
+            if let url = ev.awayLogo?.absoluteString {
+                logoUpdates[ev.awayTeam.lowercased()] = url
+                logoUpdates[ev.awayFullName.lowercased()] = url
+            }
+            leagueUpdates[ev.homeTeam.lowercased()] = ev.league.displayName
+            leagueUpdates[ev.awayTeam.lowercased()] = ev.league.displayName
+        }
+        if !logoUpdates.isEmpty {
+            for (k, v) in logoUpdates where teamLogoCache[k] != v {
+                teamLogoCache[k] = v
+            }
+        }
+        if !leagueUpdates.isEmpty {
+            for (k, v) in leagueUpdates where teamLeagueCache[k] != v {
+                teamLeagueCache[k] = v
+            }
+        }
+    }
+
+    func refreshAllEventsBoard(dayOffset: Int? = nil) async {
+        let offset = dayOffset ?? selectedDayOffset
+        selectedDayOffset = offset
+        let coreLeagues: [SportLeague] = [
+            .nfl, .collegeFootball, .nba, .mensCollegeBasketball, .nhl, .mlb,
+            .premierLeague, .championsLeague, .laLiga, .serieA, .bundesliga, .mls, .nwsl, .ufc, .f1
+        ]
+        var merged = coreLeagues
+        for fav in favoriteLeagues where !merged.contains(fav) {
+            merged.append(fav)
+        }
+        let target = merged.filter { !hiddenLeagues.contains($0) }
+        isLoadingAllEventsBoard = true
+        let events = await SportsService.shared.fetchEventsAcrossLeagues(target, date: targetDate(for: offset))
+        allEventsBoard = sortEvents(events)
+        isLoadingAllEventsBoard = false
     }
 
     func toggleFavoriteLeague(_ league: SportLeague) {
@@ -841,7 +997,9 @@ final class AppState: ObservableObject {
             hiddenLeagues: Array(hiddenLeagues),
             appTheme: appTheme,
             cardGradientStyle: cardGradientStyle,
-            useLocalCastRelay: useLocalCastRelay
+            useLocalCastRelay: useLocalCastRelay,
+            excludedTitles: excludedTitles,
+            manualNetworkOverrides: manualNetworkOverrides
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -876,6 +1034,9 @@ final class AppState: ObservableObject {
         if let theme = payload.appTheme { appTheme = theme }
         if let grad = payload.cardGradientStyle { cardGradientStyle = grad }
         if let relay = payload.useLocalCastRelay { useLocalCastRelay = relay }
+        if let excl = payload.excludedTitles { excludedTitles = excl }
+        if let netOv = payload.manualNetworkOverrides { manualNetworkOverrides = netOv }
+        pinnedTeamsOrder = Array(pinnedTeams).sorted()
     }
 
     // MARK: - Persistence Helpers
@@ -943,5 +1104,15 @@ final class AppState: ObservableObject {
         if let favLeagues = loadCodable([SportLeague].self, key: "favoriteLeagues") { favoriteLeagues = favLeagues }
         if let hidLeagues = loadCodable([SportLeague].self, key: "hiddenLeagues") { hiddenLeagues = Set(hidLeagues) }
         if let alerts = ud.array(forKey: "scheduledAlertEventIDs") as? [String] { scheduledAlertEventIDs = Set(alerts) }
+        if let order = ud.array(forKey: "pinnedTeamsOrder") as? [String] {
+            pinnedTeamsOrder = order.filter { pinnedTeams.contains($0) }
+            for t in pinnedTeams where !pinnedTeamsOrder.contains(t) { pinnedTeamsOrder.append(t) }
+        } else {
+            pinnedTeamsOrder = Array(pinnedTeams).sorted()
+        }
+        if let excl = ud.array(forKey: "excludedTitles") as? [String] { excludedTitles = excl }
+        if let netOv = ud.dictionary(forKey: "manualNetworkOverrides") as? [String: String] { manualNetworkOverrides = netOv }
+        if let tLogos = ud.dictionary(forKey: "teamLogoCache") as? [String: String] { teamLogoCache = tLogos }
+        if let tLeagues = ud.dictionary(forKey: "teamLeagueCache") as? [String: String] { teamLeagueCache = tLeagues }
     }
 }

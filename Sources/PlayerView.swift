@@ -89,6 +89,25 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
             pip?.canStartPictureInPictureAutomaticallyFromInline = true
             self.pipController = pip
         }
+
+        // Carry live video (including In-App PiP!) out into System PiP automatically when leaving the app
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.startSystemPiPForBackgroundIfNeeded()
+            }
+        }
+    }
+
+    func startSystemPiPForBackgroundIfNeeded() {
+        guard currentChannelID != nil, !isPaused, player.currentItem != nil else { return }
+        guard let pip = pipController, !pip.isPictureInPictureActive else { return }
+        if pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+        }
     }
 
     func load(
@@ -383,7 +402,7 @@ struct PersistentVideoHostView: UIViewRepresentable {
     }
 }
 
-// MARK: - Fullscreen Player Overlay (Zero-Buffer Morph from Inline/In-App PiP + AirPlay + Chromecast + Backup Feeds)
+// MARK: - Nuvio-Style Fullscreen Player Overlay (Zero-Crowding, Screen Lock, Bottom Full-Width Title & Utility Strip)
 
 struct PlayerView: View {
     @EnvironmentObject var appState: AppState
@@ -392,8 +411,14 @@ struct PlayerView: View {
     let channel: Channel
 
     @State private var showControls: Bool = true
+    @State private var isScreenLocked: Bool = false
     @State private var showTracksSheet: Bool = false
     @State private var showFeedsSheet: Bool = false
+
+    private var primaryQualityTag: String? {
+        let badges = playback.techInfo.badges(fallbackChannelName: channel.name)
+        return badges.first
+    }
 
     var body: some View {
         ZStack {
@@ -409,267 +434,303 @@ struct PlayerView: View {
                 }
 
             if showControls {
-                VStack {
-                    // Top bar
-                    HStack(spacing: 8) {
-                        Menu {
+                if isScreenLocked {
+                    // Screen Locked State — floating unlock button only
+                    VStack {
+                        HStack {
+                            Spacer()
                             Button {
-                                let all = VideoAspectMode.allCases
-                                if let idx = all.firstIndex(of: playback.aspectMode) {
-                                    playback.aspectMode = all[(idx + 1) % all.count]
+                                HapticsManager.light()
+                                isScreenLocked = false
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "lock.fill")
+                                        .font(.system(size: 14, weight: .bold))
+                                    Text("Unlock")
+                                        .font(.system(size: 13, weight: .semibold))
                                 }
-                            } label: {
-                                Label("Aspect Ratio: \(playback.aspectMode.rawValue)", systemImage: "aspectratio")
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(Color.black.opacity(0.68), in: Capsule())
+                                .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 1))
                             }
-                            Button {
-                                showTracksSheet = true
-                            } label: {
-                                Label("Audio & Subtitles", systemImage: "captions.bubble")
-                            }
-                            Button {
-                                playback.reconnect()
-                            } label: {
-                                Label("Reconnect Stream", systemImage: "arrow.clockwise")
-                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 16)
+                        Spacer()
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        // Top-Right Minimal 3-Button Cluster (Multi-View, Screen Lock, Back/Minimize)
+                        HStack(spacing: 14) {
+                            Spacer()
+
                             Button {
                                 HapticsManager.light()
                                 appState.isPlayerExpanded = false
                                 appState.isInAppPiP = false
                                 appState.isMultiViewPresented = true
                             } label: {
-                                Label("Open in Multi-View", systemImage: "rectangle.split.2x2")
+                                Image(systemName: "rectangle.split.2x2")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .background(Color.black.opacity(0.45), in: Circle())
                             }
-                            Divider()
-                            ForEach(ExternalPlayerApp.allCases) { ext in
-                                Button {
-                                    ExternalPlayerLauncher.open(channel: channel, in: ext)
-                                } label: {
-                                    Label("Open in \(ext.rawValue)", systemImage: "arrow.up.right.square")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .rotationEffect(.degrees(90))
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.black.opacity(0.45), in: Circle())
-                        }
+                            .buttonStyle(.plain)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(appState.displayName(for: channel))
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                if let ev = appState.activeEvent {
-                                    Text("\(ev.awayTeam) vs \(ev.homeTeam)")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(appState.appTheme.secondaryAccent)
-                                        .lineLimit(1)
-                                } else {
-                                    Text(channel.group)
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.white.opacity(0.75))
-                                        .lineLimit(1)
-                                }
-                                if let statusMessage = playback.statusMessage {
-                                    Text("• \(statusMessage)")
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(appState.appTheme.secondaryAccent)
-                                }
+                            Button {
+                                HapticsManager.light()
+                                isScreenLocked = true
+                            } label: {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .background(Color.black.opacity(0.45), in: Circle())
                             }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                HapticsManager.light()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    appState.isInAppPiP = true
+                                    appState.isPlayerExpanded = false
+                                }
+                            } label: {
+                                Image(systemName: "arrow.left")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .background(Color.black.opacity(0.45), in: Circle())
+                            }
+                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 14)
+                        .padding(.bottom, 10)
+                        .background(
+                            LinearGradient(colors: [Color.black.opacity(0.72), Color.clear], startPoint: .top, endPoint: .bottom)
+                        )
 
                         Spacer()
 
-                        // In-Player Backup Feeds Switcher
-                        if appState.activeEventFeeds.count > 1 {
+                        // Center Playback Controls (-10s / Large Pause-Play / +10s)
+                        HStack(spacing: 42) {
                             Button {
-                                HapticsManager.light()
-                                showFeedsSheet = true
+                                playback.seekBy(seconds: -10)
                             } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "antenna.radiowaves.left.and.right")
-                                        .font(.caption2)
-                                    Text("Feeds (\(appState.activeEventFeeds.count))")
-                                        .font(.caption2.bold())
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(FjordTheme.matchGreen.opacity(0.85), in: Capsule())
+                                Image(systemName: "gobackward.10")
+                                    .font(.system(size: 26, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 52, height: 52)
+                                    .background(Color.black.opacity(0.38), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                playback.togglePlayPause()
+                            } label: {
+                                Image(systemName: playback.isPaused ? "play.fill" : "pause.fill")
+                                    .font(.system(size: 34, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 70, height: 70)
+                                    .background(Color.black.opacity(0.45), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                playback.seekBy(seconds: 10)
+                            } label: {
+                                Image(systemName: "goforward.10")
+                                    .font(.system(size: 26, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 52, height: 52)
+                                    .background(Color.black.opacity(0.38), in: Circle())
                             }
                             .buttonStyle(.plain)
                         }
 
-                        // Chromecast Button
-                        CastRouteButton(tint: castManager.isConnected ? UIColor(appState.appTheme.accentColor) : .white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.black.opacity(0.45), in: Circle())
-
-                        // AirPlay Button
-                        AirPlayRoutePickerButton(accent: UIColor(appState.appTheme.accentColor))
-                            .frame(width: 34, height: 34)
-                            .background(Color.black.opacity(0.45), in: Circle())
-
-                        // In-App Floating PiP (Instant, Zero Re-Buffer!)
-                        Button {
-                            HapticsManager.light()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                appState.isInAppPiP = true
-                                appState.isPlayerExpanded = false
-                            }
-                        } label: {
-                            Image(systemName: "rectangle.inset.bottomright.filled")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(Color.black.opacity(0.45), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        // Native System PiP
-                        Button {
-                            HapticsManager.light()
-                            playback.toggleSystemPiP()
-                        } label: {
-                            Image(systemName: playback.isSystemPiPActive ? "pip.exit" : "pip.enter")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(playback.isSystemPiPActive ? appState.appTheme.accentColor : Color.white)
-                                .frame(width: 34, height: 34)
-                                .background(Color.black.opacity(0.45), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        // Close / Minimize to In-App PiP
-                        Button {
-                            HapticsManager.light()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                appState.isInAppPiP = true
-                                appState.isPlayerExpanded = false
-                            }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(Color.black.opacity(0.45), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 14)
-                    .background(
-                        LinearGradient(colors: [Color.black.opacity(0.8), Color.clear], startPoint: .top, endPoint: .bottom)
-                    )
-
-                    Spacer()
-
-                    // Center Playback Controls (-10s / Play-Pause / +10s)
-                    HStack(spacing: 36) {
-                        Button {
-                            playback.seekBy(seconds: -10)
-                        } label: {
-                            Image(systemName: "gobackward.10")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 48, height: 48)
-                                .background(Color.black.opacity(0.42), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            playback.togglePlayPause()
-                        } label: {
-                            Image(systemName: playback.isPaused ? "play.fill" : "pause.fill")
-                                .font(.system(size: 28, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 64, height: 64)
-                                .background(Color.black.opacity(0.5), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            playback.seekBy(seconds: 10)
-                        } label: {
-                            Image(systemName: "goforward.10")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 48, height: 48)
-                                .background(Color.black.opacity(0.42), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Spacer()
-
-                    // Bottom Bar: Mute + LIVE pill + Tech Badges + Aspect Ratio pill
-                    HStack(spacing: 10) {
-                        Button {
-                            playback.isMuted.toggle()
-                        } label: {
-                            Image(systemName: playback.isMuted ? "speaker.slash.fill" : "waveform")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.black.opacity(0.45), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        HStack(spacing: 5) {
-                            Circle().fill(FjordTheme.liveRed).frame(width: 7, height: 7)
-                            Text("LIVE")
-                                .font(.caption.bold())
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-
-                        let badges = playback.techInfo.badges(fallbackChannelName: channel.name)
-                        if !badges.isEmpty {
-                            HStack(spacing: 5) {
-                                ForEach(badges.prefix(4), id: \.self) { badge in
-                                    Text(badge)
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(Color.white.opacity(0.9))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 3)
-                                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                }
-                            }
-                        }
-
                         Spacer()
 
-                        Button {
-                            let all = VideoAspectMode.allCases
-                            if let idx = all.firstIndex(of: playback.aspectMode) {
-                                playback.aspectMode = all[(idx + 1) % all.count]
+                        // Nuvio Bottom Stack: Full-Width Channel Title + Sleek Live Bar + Single-Row Utility Icons
+                        VStack(alignment: .leading, spacing: 10) {
+                            // Full-width channel name + quality tag + optional event/buffering subtitle
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(appState.displayName(for: channel).uppercased())
+                                        .font(NuvioTypography.playerTitle)
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+
+                                    if let tag = primaryQualityTag {
+                                        Text(tag)
+                                            .font(.system(size: 11, weight: .heavy))
+                                            .tracking(1.0)
+                                            .foregroundStyle(Color.white.opacity(0.9))
+                                    }
+                                }
+
+                                HStack(spacing: 8) {
+                                    if let ev = appState.activeEvent {
+                                        Text("\(ev.awayTeam) vs \(ev.homeTeam)")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(appState.appTheme.secondaryAccent)
+                                            .lineLimit(1)
+                                    }
+                                    if let statusMessage = playback.statusMessage {
+                                        Text("• \(statusMessage)")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(appState.appTheme.secondaryAccent)
+                                    }
+                                }
                             }
-                        } label: {
-                            Text(playback.aspectMode.rawValue)
-                                .font(.caption2.bold())
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.92), in: Capsule())
+
+                            // Sleek Edge-to-Edge Live Progress Bar
+                            Capsule()
+                                .fill(Color.white.opacity(0.28))
+                                .frame(height: 4)
+                                .overlay(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.white)
+                                        .frame(height: 4)
+                                }
+
+                            // Single-Row Nuvio Utility Icon Strip + LIVE Indicator
+                            HStack(spacing: 14) {
+                                // CC / Subtitles & Audio
+                                Button {
+                                    showTracksSheet = true
+                                } label: {
+                                    Image(systemName: "captions.bubble")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                // Mute / Audio
+                                Button {
+                                    playback.isMuted.toggle()
+                                } label: {
+                                    Image(systemName: playback.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(playback.isMuted ? FjordTheme.liveRed : Color.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                // Backup Feeds (compact icon + count badge, never wraps!)
+                                if appState.activeEventFeeds.count > 1 {
+                                    Button {
+                                        HapticsManager.light()
+                                        showFeedsSheet = true
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                                .font(.system(size: 15, weight: .bold))
+                                            Text("\(appState.activeEventFeeds.count)")
+                                                .font(.system(size: 11, weight: .heavy).monospacedDigit())
+                                        }
+                                        .foregroundStyle(FjordTheme.matchGreen)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                // In-App Floating PiP
+                                Button {
+                                    HapticsManager.light()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        appState.isInAppPiP = true
+                                        appState.isPlayerExpanded = false
+                                    }
+                                } label: {
+                                    Image(systemName: "rectangle.inset.bottomright.filled")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                // System PiP
+                                Button {
+                                    HapticsManager.light()
+                                    playback.toggleSystemPiP()
+                                } label: {
+                                    Image(systemName: playback.isSystemPiPActive ? "pip.exit" : "pip.enter")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(playback.isSystemPiPActive ? appState.appTheme.accentColor : Color.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                // Aspect Ratio
+                                Button {
+                                    let all = VideoAspectMode.allCases
+                                    if let idx = all.firstIndex(of: playback.aspectMode) {
+                                        playback.aspectMode = all[(idx + 1) % all.count]
+                                        appState.showToast("Aspect: \(playback.aspectMode.rawValue)")
+                                    }
+                                } label: {
+                                    Image(systemName: "aspectratio")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                // Chromecast
+                                CastRouteButton(tint: castManager.isConnected ? UIColor(appState.appTheme.accentColor) : .white)
+                                    .frame(width: 24, height: 24)
+
+                                // AirPlay
+                                AirPlayRoutePickerButton(accent: UIColor(appState.appTheme.accentColor))
+                                    .frame(width: 24, height: 24)
+
+                                // More / Reconnect / External Players
+                                Menu {
+                                    Button {
+                                        playback.reconnect()
+                                    } label: {
+                                        Label("Reconnect Stream", systemImage: "arrow.clockwise")
+                                    }
+                                    Divider()
+                                    ForEach(ExternalPlayerApp.allCases) { ext in
+                                        Button {
+                                            ExternalPlayerLauncher.open(channel: channel, in: ext)
+                                        } label: {
+                                            Label("Open in \(ext.rawValue)", systemImage: "arrow.up.right.square")
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "wrench.and.screwdriver")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                // Right LIVE Indicator
+                                HStack(spacing: 5) {
+                                    Circle().fill(FjordTheme.liveRed).frame(width: 7, height: 7)
+                                    Text("LIVE")
+                                        .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .padding(.top, 2)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 16)
+                        .padding(.bottom, 18)
+                        .background(
+                            LinearGradient(colors: [Color.clear, Color.black.opacity(0.86)], startPoint: .top, endPoint: .bottom)
+                        )
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 14)
-                    .background(
-                        LinearGradient(colors: [Color.clear, Color.black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
-                    )
                 }
             }
         }
         .gesture(
             DragGesture(minimumDistance: 40)
                 .onEnded { value in
-                    if value.translation.height > 80 {
+                    if !isScreenLocked && value.translation.height > 80 {
                         HapticsManager.light()
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                             appState.isInAppPiP = true
@@ -691,6 +752,7 @@ struct PlayerView: View {
                 selectedAudioID: $playback.selectedAudioTrackID,
                 selectedSubtitleID: $playback.selectedSubtitleTrackID
             )
+            .environmentObject(appState)
             .presentationDetents([.medium])
         }
         .sheet(isPresented: $showFeedsSheet) {

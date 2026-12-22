@@ -351,6 +351,8 @@ struct AppBackupPayload: Codable {
     var appTheme: AppTheme?
     var cardGradientStyle: CardGradientStyle?
     var useLocalCastRelay: Bool?
+    var excludedTitles: [String]?
+    var manualNetworkOverrides: [String: String]?
 }
 
 // MARK: - Sports Hub Models
@@ -669,6 +671,8 @@ struct SportEvent: Identifiable, Hashable {
     let awayAltColorHex: String?
     let homeScore: String
     let awayScore: String
+    let homeRecord: String
+    let awayRecord: String
     let homeLogo: URL?
     let awayLogo: URL?
     let statusText: String
@@ -694,6 +698,8 @@ struct StandingEntry: Identifiable, Hashable {
     let losses: String
     let diff: String
     let pointsOrPct: String
+    let winPct: String
+    let gamesBehind: String
 }
 
 struct StandingGroup: Identifiable, Hashable {
@@ -873,4 +879,224 @@ enum DiscoverQualityFilter: String, CaseIterable, Identifiable, Hashable {
     case fhd60 = "FHD / 60FPS"
     case savedOnly = "Saved Only"
     var id: String { rawValue }
+}
+
+
+// MARK: - Official League Logo URLs (ESPN Official CDN — Fast Cached PNGs)
+
+extension SportLeague {
+    var officialLogoURL: URL? {
+        let path: String
+        switch self {
+        case .premierLeague: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png"
+        case .laLiga: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/15.png"
+        case .serieA: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/12.png"
+        case .bundesliga: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/10.png"
+        case .ligue1: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/9.png"
+        case .mls: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/19.png"
+        case .nwsl: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/2323.png"
+        case .wsl: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/2315.png"
+        case .ligaMX: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/22.png"
+        case .eredivisie: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/11.png"
+        case .primeiraLiga: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/14.png"
+        case .championship: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/24.png"
+        case .championsLeague: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/2.png"
+        case .europaLeague: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/2310.png"
+        case .conferenceLeague: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/20296.png"
+        case .womensChampionsLeague: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/2313.png"
+        case .faCup: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/40.png"
+        case .carabaoCup: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/41.png"
+        case .copaDelRey: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/80.png"
+        case .worldCup: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/4.png"
+        case .womensWorldCup: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/2306.png"
+        case .euros: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/74.png"
+        case .copaAmerica: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/83.png"
+        case .concacafGoldCup: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/79.png"
+        case .concacafChampionsCup: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/42.png"
+        case .copaLibertadores: path = "https://a.espncdn.com/i/leaguelogos/soccer/500/13.png"
+        case .nfl: path = "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png"
+        case .collegeFootball: path = "https://a.espncdn.com/i/teamlogos/ncaa/500/ncaa.png"
+        case .nba: path = "https://a.espncdn.com/i/teamlogos/leagues/500/nba.png"
+        case .wnba: path = "https://a.espncdn.com/i/teamlogos/leagues/500/wnba.png"
+        case .mensCollegeBasketball: path = "https://a.espncdn.com/i/teamlogos/ncaa/500/ncaa.png"
+        case .womensCollegeBasketball: path = "https://a.espncdn.com/i/teamlogos/ncaa/500/ncaa.png"
+        case .nhl: path = "https://a.espncdn.com/i/teamlogos/leagues/500/nhl.png"
+        case .mlb: path = "https://a.espncdn.com/i/teamlogos/leagues/500/mlb.png"
+        case .f1: path = "https://a.espncdn.com/i/teamlogos/leagues/500/f1.png"
+        case .ufc: path = "https://a.espncdn.com/i/teamlogos/leagues/500/ufc.png"
+        case .atp: path = "https://a.espncdn.com/i/teamlogos/leagues/500/atp.png"
+        case .wta: path = "https://a.espncdn.com/i/teamlogos/leagues/500/wta.png"
+        case .pga: path = "https://a.espncdn.com/i/teamlogos/leagues/500/pga.png"
+        }
+        return URL(string: path)
+    }
+
+    var sportDisplayLabel: String {
+        switch sportPath {
+        case "soccer": return "Football"
+        case "football": return "American Football"
+        case "basketball": return "Basketball"
+        case "hockey": return "Hockey"
+        case "baseball": return "Baseball"
+        case "racing": return "Motorsport"
+        case "mma": return "Combat Sports"
+        case "tennis": return "Tennis"
+        case "golf": return "Golf"
+        default: return "Sports"
+        }
+    }
+}
+
+// MARK: - Nuvio All Events Sport Icon Filter Pills
+
+enum AllEventsSportFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case football = "American Football"
+    case basketball = "Basketball"
+    case hockey = "Hockey"
+    case soccer = "Soccer"
+    case baseball = "Baseball"
+    case other = "More Sports"
+
+    var id: String { rawValue }
+
+    var emoji: String? {
+        switch self {
+        case .all: return nil
+        case .football: return "🏈"
+        case .basketball: return "🏀"
+        case .hockey: return "🏒"
+        case .soccer: return "⚽"
+        case .baseball: return "⚾"
+        case .other: return "🏁"
+        }
+    }
+
+    func matches(league: SportLeague) -> Bool {
+        switch self {
+        case .all: return true
+        case .football: return league.sportPath == "football"
+        case .basketball: return league.sportPath == "basketball"
+        case .hockey: return league.sportPath == "hockey"
+        case .soccer: return league.sportPath == "soccer"
+        case .baseball: return league.sportPath == "baseball"
+        case .other: return ["racing", "mma", "tennis", "golf"].contains(league.sportPath)
+        }
+    }
+}
+
+// MARK: - ESPN Team Picker Model (for "Pick your teams" in Following tab)
+
+struct ESPNTeamInfo: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let shortName: String
+    let league: SportLeague
+    let logoURL: URL?
+    let colorHex: String?
+}
+
+// MARK: - Nuvio Grouped Sports Networks Catalog (Football, Basketball, Baseball, Hockey, Soccer, etc.)
+
+struct SportsNetworkDefinition: Identifiable, Hashable {
+    let id: String
+    let sportGroup: String
+    let name: String
+    let monogram: String
+    let badgeHex: String
+    let officialLogoURL: URL?
+    let matchPhrases: [String]
+
+    static let catalog: [SportsNetworkDefinition] = [
+        // Football
+        SportsNetworkDefinition(
+            id: "nfl-network", sportGroup: "Football", name: "NFL Network", monogram: "NFL", badgeHex: "013369",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png"),
+            matchPhrases: ["nfl network", "nfl net"]
+        ),
+        SportsNetworkDefinition(
+            id: "nfl-redzone", sportGroup: "Football", name: "NFL RedZone", monogram: "RZ", badgeHex: "C8102E",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png"),
+            matchPhrases: ["redzone", "red zone"]
+        ),
+        // Basketball
+        SportsNetworkDefinition(
+            id: "nba-tv", sportGroup: "Basketball", name: "NBA TV", monogram: "NBA", badgeHex: "1D428A",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/nba.png"),
+            matchPhrases: ["nba tv", "nbatv"]
+        ),
+        SportsNetworkDefinition(
+            id: "nba-tv-ca", sportGroup: "Basketball", name: "NBA TV Canada", monogram: "NBA", badgeHex: "5A32A3",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/nba.png"),
+            matchPhrases: ["nba tv canada", "nbatv canada", "nba tv ca"]
+        ),
+        // Baseball
+        SportsNetworkDefinition(
+            id: "mlb-network", sportGroup: "Baseball", name: "MLB Network", monogram: "MLB", badgeHex: "041E42",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/mlb.png"),
+            matchPhrases: ["mlb network", "mlb net"]
+        ),
+        SportsNetworkDefinition(
+            id: "mlb-strike-zone", sportGroup: "Baseball", name: "MLB Strike Zone", monogram: "SZ", badgeHex: "1C3F6E",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/mlb.png"),
+            matchPhrases: ["strike zone", "strikezone"]
+        ),
+        // Hockey
+        SportsNetworkDefinition(
+            id: "nhl-network", sportGroup: "Hockey", name: "NHL Network", monogram: "NHL", badgeHex: "22252A",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/nhl.png"),
+            matchPhrases: ["nhl network", "nhl net"]
+        ),
+        // Soccer
+        SportsNetworkDefinition(
+            id: "sky-sports-pl", sportGroup: "Soccer", name: "Sky Sports Premier League", monogram: "SKY", badgeHex: "38003C",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png"),
+            matchPhrases: ["sky sports premier", "sky sports pl", "sky sports main event"]
+        ),
+        SportsNetworkDefinition(
+            id: "tnt-sports", sportGroup: "Soccer", name: "TNT Sports", monogram: "TNT", badgeHex: "1F2958",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/leaguelogos/soccer/500/2.png"),
+            matchPhrases: ["tnt sports 1", "tnt sports 2", "tnt sports 3", "tnt sports"]
+        ),
+        SportsNetworkDefinition(
+            id: "bein-sports", sportGroup: "Soccer", name: "beIN SPORTS", monogram: "beIN", badgeHex: "5C2D91",
+            officialLogoURL: nil,
+            matchPhrases: ["bein sports", "bein sport"]
+        ),
+        SportsNetworkDefinition(
+            id: "cbs-golazo", sportGroup: "Soccer", name: "CBS Sports Golazo", monogram: "CBS", badgeHex: "0E4C92",
+            officialLogoURL: nil,
+            matchPhrases: ["golazo", "cbs sports"]
+        ),
+        // Motorsport & Combat
+        SportsNetworkDefinition(
+            id: "sky-sports-f1", sportGroup: "Motorsport & Combat", name: "Sky Sports F1", monogram: "F1", badgeHex: "E10600",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/f1.png"),
+            matchPhrases: ["sky sports f1", "f1 tv", "f1tv", "formula 1"]
+        ),
+        SportsNetworkDefinition(
+            id: "ufc-fight-pass", sportGroup: "Motorsport & Combat", name: "UFC Fight Pass", monogram: "UFC", badgeHex: "D20A0A",
+            officialLogoURL: URL(string: "https://a.espncdn.com/i/teamlogos/leagues/500/ufc.png"),
+            matchPhrases: ["ufc", "fight pass"]
+        ),
+        // Major Sports Channels
+        SportsNetworkDefinition(
+            id: "espn", sportGroup: "Major Networks", name: "ESPN", monogram: "ESPN", badgeHex: "CC0000",
+            officialLogoURL: nil,
+            matchPhrases: ["espn"]
+        ),
+        SportsNetworkDefinition(
+            id: "fox-sports", sportGroup: "Major Networks", name: "Fox Sports / FS1", monogram: "FS1", badgeHex: "003580",
+            officialLogoURL: nil,
+            matchPhrases: ["fs1", "fs2", "fox sports"]
+        )
+    ]
+
+    static var groupedCatalog: [(sport: String, networks: [SportsNetworkDefinition])] {
+        let order = ["Football", "Basketball", "Baseball", "Hockey", "Soccer", "Motorsport & Combat", "Major Networks"]
+        return order.compactMap { sport in
+            let items = catalog.filter { $0.sportGroup == sport }
+            return items.isEmpty ? nil : (sport: sport, networks: items)
+        }
+    }
 }

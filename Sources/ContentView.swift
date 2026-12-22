@@ -80,9 +80,9 @@ struct ContentView: View {
                         } label: {
                             VStack(spacing: 3) {
                                 Image(systemName: tab.icon)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(size: 17, weight: .semibold))
                                 Text(tab.rawValue)
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(NuvioTypography.tabLabel)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)

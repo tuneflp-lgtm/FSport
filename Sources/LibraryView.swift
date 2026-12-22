@@ -212,9 +212,7 @@ struct LibraryView: View {
                                 appState.showToast(isFav ? "Unfollowed \(league.displayName)" : "Following \(league.displayName)")
                             } label: {
                                 HStack(spacing: 6) {
-                                    Image(systemName: isFav ? "star.fill" : "star")
-                                        .font(.caption2)
-                                        .foregroundStyle(isFav ? Color.white : FjordTheme.mutedText)
+                                    OfficialLeagueLogoView(league: league, size: 20, cornerRadius: 5)
                                     Text(league.displayName)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(isFav ? Color.white : FjordTheme.mutedText)
