@@ -1,0 +1,79 @@
+name: Build Unsigned IPA (iOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build iOS IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project FjordSports.xcodeproj \
+            -scheme FjordSports-iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/ios \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package iOS IPA
+        run: |
+          mkdir -p output/ios/Payload
+          cp -R build/ios/Build/Products/Release-iphoneos/FjordSports.app output/ios/Payload/
+          cd output/ios
+          zip -r ../../FjordSports-iOS-unsigned.ipa Payload
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FjordSports-iOS-unsigned
+          path: FjordSports-iOS-unsigned.ipa
+          retention-days: 30
+
+  publish-release:
+    name: Publish Raw IPA to GitHub Release
+    needs: [build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built IPA
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Create GitHub Release with raw IPA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          files=(release-files/*.ipa)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No IPA files found to release."
+            exit 1
+          fi
+          gh release create "build-${{ github.run_number }}" "${files[@]}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "FjordSports Build #${{ github.run_number }}" \
+            --notes "Unsigned IPA build from commit ${{ github.sha }}." \
+            --latest
