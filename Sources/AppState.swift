@@ -264,6 +264,7 @@ final class AppState: ObservableObject {
                     cleanMap[ch.id] = clean
                     if !badges.isEmpty { badgeMap[ch.id] = badges }
 
+                    let toks = ChannelMatcher.tokenize(hay)
                     indexed.append(
                         IndexedChannel(
                             channel: ch,
@@ -272,7 +273,8 @@ final class AppState: ObservableObject {
                             qualityScore: qScore,
                             regions: regions,
                             isSportsOrEvent: isSports,
-                            haystackLower: hay
+                            haystackLower: hay,
+                            tokens: toks
                         )
                     )
                 }
@@ -664,6 +666,16 @@ final class AppState: ObservableObject {
             standingsGroups = []
         }
         isLoadingStandings = false
+    }
+
+    func fetchUpcomingWeekForMySports() async {
+        let targetLeagues = favoriteLeagues.isEmpty
+            ? [SportLeague.premierLeague, .championsLeague, .laLiga, .nwsl, .nfl, .nba]
+            : favoriteLeagues
+        isLoadingMySports = true
+        let events = await SportsService.shared.fetchEventsAcrossLeagues(targetLeagues, date: targetDate(for: selectedDayOffset))
+        allFavoriteEvents = sortEvents(events)
+        isLoadingMySports = false
     }
 
     func isEventPinned(_ event: SportEvent) -> Bool {

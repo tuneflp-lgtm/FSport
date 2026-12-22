@@ -362,8 +362,8 @@ enum SportCategory: String, CaseIterable, Identifiable, Codable {
 enum SportsSubTab: String, CaseIterable, Identifiable {
     case mySports = "My Sports"
     case allEvents = "All Events"
-    case tables = "Tables"
-    case networks = "League Networks"
+    case following = "Following"
+    case networks = "Networks"
     var id: String { rawValue }
 }
 
@@ -504,6 +504,108 @@ enum SportLeague: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    var shortCode: String {
+        switch self {
+        case .premierLeague: return "EPL"
+        case .laLiga: return "LALIGA"
+        case .serieA: return "SERIE A"
+        case .bundesliga: return "BUNDESLIGA"
+        case .ligue1: return "LIGUE 1"
+        case .mls: return "MLS"
+        case .nwsl: return "NWSL"
+        case .wsl: return "WSL"
+        case .ligaMX: return "LIGA MX"
+        case .eredivisie: return "EREDIVISIE"
+        case .primeiraLiga: return "LIGA PT"
+        case .championship: return "EFL"
+        case .championsLeague: return "UCL"
+        case .europaLeague: return "UEL"
+        case .conferenceLeague: return "UECL"
+        case .womensChampionsLeague: return "UWCL"
+        case .faCup: return "FA CUP"
+        case .carabaoCup: return "EFL CUP"
+        case .copaDelRey: return "COPA"
+        case .worldCup: return "WC"
+        case .womensWorldCup: return "WWC"
+        case .euros: return "EURO"
+        case .copaAmerica: return "COPA"
+        case .concacafGoldCup: return "GOLD CUP"
+        case .concacafChampionsCup: return "CCC"
+        case .copaLibertadores: return "LIBERTADORES"
+        case .nfl: return "NFL"
+        case .collegeFootball: return "NCAAF"
+        case .nba: return "NBA"
+        case .wnba: return "WNBA"
+        case .mensCollegeBasketball: return "NCAAB"
+        case .womensCollegeBasketball: return "NCAAW"
+        case .nhl: return "NHL"
+        case .mlb: return "MLB"
+        case .f1: return "F1"
+        case .ufc: return "UFC"
+        case .atp: return "ATP"
+        case .wta: return "WTA"
+        case .pga: return "PGA"
+        }
+    }
+
+    var sportSymbol: String {
+        switch sportPath {
+        case "soccer": return "soccerball"
+        case "football": return "football.fill"
+        case "basketball": return "basketball.fill"
+        case "hockey": return "hockey.puck.fill"
+        case "baseball": return "baseball.fill"
+        case "racing": return "flag.checkered"
+        case "mma": return "figure.boxing"
+        case "tennis": return "tennisball.fill"
+        case "golf": return "figure.golf"
+        default: return "sportscourt.fill"
+        }
+    }
+
+    var dedicatedChannelPhrases: [String] {
+        switch self {
+        case .premierLeague: return ["premier league", "sky sports premier", "sky sports pl", "epl", "peacock"]
+        case .championship: return ["efl", "sky sports football", "championship"]
+        case .faCup: return ["fa cup"]
+        case .carabaoCup: return ["carabao", "efl cup"]
+        case .nwsl: return ["nwsl", "nwsl+"]
+        case .wsl: return ["wsl", "women super league"]
+        case .laLiga: return ["laliga", "la liga", "laligatv", "espn deportes"]
+        case .copaDelRey: return ["copa del rey"]
+        case .serieA: return ["serie a"]
+        case .bundesliga: return ["bundesliga"]
+        case .ligue1: return ["ligue 1"]
+        case .eredivisie: return ["eredivisie"]
+        case .primeiraLiga: return ["primeira liga", "liga portugal"]
+        case .mls: return ["mls", "mls season pass"]
+        case .ligaMX: return ["liga mx", "tudn", "univision"]
+        case .championsLeague: return ["champions league", "ucl", "uefa champions"]
+        case .europaLeague: return ["europa league", "uel"]
+        case .conferenceLeague: return ["conference league", "uecl"]
+        case .womensChampionsLeague: return ["uwcl", "women champions"]
+        case .worldCup: return ["world cup", "fifa"]
+        case .womensWorldCup: return ["women world cup", "wwc"]
+        case .euros: return ["uefa euro"]
+        case .copaAmerica: return ["copa america"]
+        case .concacafGoldCup: return ["gold cup"]
+        case .concacafChampionsCup: return ["concacaf"]
+        case .copaLibertadores: return ["libertadores"]
+        case .nfl: return ["nfl network", "nfl redzone", "nfl sunday", "sky sports nfl", "nfl"]
+        case .collegeFootball: return ["sec network", "big ten", "acc network", "espn u", "espnu", "ncaaf"]
+        case .nba: return ["nba tv", "nbatv", "nba league pass", "nba pass", "sky sports nba", "nba"]
+        case .wnba: return ["wnba", "wnba league pass"]
+        case .mensCollegeBasketball: return ["ncaab", "march madness", "espn u", "espnu", "big ten", "sec network"]
+        case .womensCollegeBasketball: return ["ncaaw", "sec network", "acc network"]
+        case .nhl: return ["nhl network", "nhl center ice", "nhl"]
+        case .mlb: return ["mlb network", "mlb extra innings", "mlb"]
+        case .f1: return ["sky sports f1", "formula 1", "f1 tv", "f1tv"]
+        case .ufc: return ["ufc", "ufc fight pass", "ufc ppv"]
+        case .atp, .wta: return ["tennis channel", "sky sports tennis"]
+        case .pga: return ["golf channel", "sky sports golf", "pga tour"]
+        }
+    }
+
     var broadcastKeywords: [String] {
         switch self {
         case .premierLeague, .championship, .faCup, .carabaoCup:
@@ -639,4 +741,5 @@ struct IndexedChannel {
     let regions: Set<RegionFilter>
     let isSportsOrEvent: Bool
     let haystackLower: String
+    let tokens: Set<String>
 }
