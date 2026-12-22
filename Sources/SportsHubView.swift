@@ -4,7 +4,7 @@ struct SportsHubView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var vpnMonitor = VPNMonitor.shared
 
-    @State private var subTab: SportsSubTab = .allEvents
+    @State private var subTab: SportsSubTab = .mySports
     @State private var selectedCategory: SportCategory = .soccer
     @State private var selectedEvent: SportEvent?
 
@@ -13,22 +13,14 @@ struct SportsHubView: View {
     }
 
     private var liveCount: Int {
-        appState.sportEvents.filter { $0.isLive }.count
+        appState.allKnownEvents.filter { $0.isLive }.count
     }
 
     private var displayedEvents: [SportEvent] {
         if subTab == .mySports {
-            let pinned = appState.sportEvents.filter { appState.isEventPinned($0) || $0.isLive }
-            return pinned.isEmpty ? appState.sportEvents : pinned
+            return appState.allFavoriteEvents
         }
         return appState.sportEvents
-    }
-
-    private var leagueNetworks: [Channel] {
-        ChannelMatcher.detectLeagueNetworks(
-            from: appState.filteredChannels,
-            prioritizeQuality: appState.qualityPriorityEnabled
-        )
     }
 
     var body: some View {
@@ -58,7 +50,11 @@ struct SportsHubView: View {
 
                     Button {
                         Task {
-                            await appState.refreshSports()
+                            if subTab == .mySports {
+                                await appState.refreshMySportsAcrossLeagues()
+                            } else {
+                                await appState.refreshSports()
+                            }
                             if subTab == .tables {
                                 await appState.refreshStandings()
                             }
@@ -82,11 +78,13 @@ struct SportsHubView: View {
                                 subTab = tab
                                 if tab == .tables {
                                     Task { await appState.refreshStandings() }
+                                } else if tab == .mySports && appState.allFavoriteEvents.isEmpty {
+                                    Task { await appState.refreshMySportsAcrossLeagues() }
                                 }
                             } label: {
                                 HStack(spacing: 5) {
                                     Text(tab.rawValue)
-                                    if tab == .allEvents && liveCount > 0 {
+                                    if tab == .mySports && liveCount > 0 {
                                         Text("\(liveCount)")
                                             .font(.caption2.bold())
                                             .padding(.horizontal, 6)
@@ -114,7 +112,13 @@ struct SportsHubView: View {
                             ForEach(-1...5, id: \.self) { offset in
                                 let active = appState.selectedDayOffset == offset
                                 Button {
-                                    Task { await appState.refreshSports(dayOffset: offset) }
+                                    Task {
+                                        if subTab == .mySports {
+                                            await appState.refreshMySportsAcrossLeagues(dayOffset: offset)
+                                        } else {
+                                            await appState.refreshSports(dayOffset: offset)
+                                        }
+                                    }
                                 } label: {
                                     Text(dayLabel(for: offset))
                                         .font(.caption.weight(.semibold))
@@ -130,8 +134,8 @@ struct SportsHubView: View {
                     }
                 }
 
-                // Sport Category & League Filter Pills (shown for Events & Tables)
-                if subTab != .networks {
+                // Sport Category & League Filter Pills (shown for All Events & Tables)
+                if subTab == .allEvents || subTab == .tables {
                     Picker("Category", selection: $selectedCategory) {
                         ForEach(SportCategory.allCases) { category in
                             Text(category.rawValue).tag(category)
@@ -203,6 +207,9 @@ struct SportsHubView: View {
         }
         .task {
             selectedCategory = appState.selectedLeague.category
+            if appState.allFavoriteEvents.isEmpty {
+                await appState.refreshMySportsAcrossLeagues()
+            }
             if appState.sportEvents.isEmpty {
                 await appState.refreshSports()
             }
@@ -211,8 +218,12 @@ struct SportsHubView: View {
             guard appState.scoreRefreshInterval != .manual else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(appState.scoreRefreshInterval.rawValue) * 1_000_000_000)
-                if !Task.isCancelled && (subTab == .allEvents || subTab == .mySports) {
-                    await appState.refreshSports()
+                if !Task.isCancelled {
+                    if subTab == .mySports {
+                        await appState.refreshMySportsAcrossLeagues()
+                    } else if subTab == .allEvents {
+                        await appState.refreshSports()
+                    }
                 }
             }
         }
@@ -220,37 +231,32 @@ struct SportsHubView: View {
 
     @ViewBuilder
     private var eventsSection: some View {
-        if appState.isLoadingSports {
+        let loading = (subTab == .mySports) ? appState.isLoadingMySports : appState.isLoadingSports
+        if loading && displayedEvents.isEmpty {
             HStack {
                 Spacer()
-                ProgressView("Loading \(appState.selectedLeague.displayName)...")
+                ProgressView(subTab == .mySports ? "Loading Your Favorite Leagues..." : "Loading \(appState.selectedLeague.displayName)...")
                     .tint(FjordTheme.iceCyan)
                     .padding(.vertical, 40)
                 Spacer()
             }
         } else if displayedEvents.isEmpty {
             ContentUnavailableView(
-                "No \(appState.selectedLeague.displayName) Fixtures",
+                subTab == .mySports ? "No Favorite League Fixtures" : "No \(appState.selectedLeague.displayName) Fixtures",
                 systemImage: "sportscourt",
-                description: Text("Switch days or pick another league above.")
+                description: Text(subTab == .mySports ? "Switch days, or star more leagues in My Fjord → Favorite & Hidden Leagues." : "Switch days or pick another league above.")
             )
             .padding(.vertical, 40)
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
                 ForEach(displayedEvents) { event in
-                    let matched = ChannelMatcher.matchChannels(
-                        for: event,
-                        from: appState.filteredChannels,
-                        manualOverrideID: appState.manualChannelOverrides[event.id],
-                        preferredRegions: appState.selectedRegions,
-                        prioritizeQuality: appState.qualityPriorityEnabled
-                    )
                     CompactMatchCard(
                         event: event,
-                        matchedChannels: matched,
+                        matchedChannels: appState.matchedChannels(for: event),
                         hideScores: appState.hideScores,
                         isPinned: appState.isEventPinned(event),
                         hasAlert: appState.scheduledAlertEventIDs.contains(event.id),
+                        showLeagueBadge: subTab == .mySports,
                         onToggleAlert: { Task { await appState.toggleKickoffAlert(for: event) } }
                     )
                     .onTapGesture { selectedEvent = event }
@@ -343,7 +349,7 @@ struct SportsHubView: View {
 
     @ViewBuilder
     private var networksSection: some View {
-        if leagueNetworks.isEmpty {
+        if appState.leagueNetworks.isEmpty {
             ContentUnavailableView(
                 "No Sports Networks Detected",
                 systemImage: "antenna.radiowaves.left.and.right",
@@ -352,10 +358,11 @@ struct SportsHubView: View {
             .padding(.vertical, 40)
         } else {
             LazyVStack(spacing: 8) {
-                ForEach(leagueNetworks) { channel in
+                ForEach(appState.leagueNetworks) { channel in
                     ChannelRowCard(
                         channel: channel,
-                        cleanName: appState.cleanChannelNames,
+                        displayName: appState.displayName(for: channel),
+                        qualityBadges: appState.qualityBadges(for: channel),
                         isPlaying: appState.activeChannel?.id == channel.id,
                         isFavorite: appState.favoriteChannelIDs.contains(channel.id),
                         onToggleFavorite: { appState.toggleFavorite(channel) }
@@ -386,11 +393,21 @@ struct CompactMatchCard: View {
     let hideScores: Bool
     let isPinned: Bool
     let hasAlert: Bool
+    var showLeagueBadge: Bool = false
     let onToggleAlert: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
+                if showLeagueBadge {
+                    Text(event.league.displayName)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(FjordTheme.iceCyan)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(FjordTheme.electricBlue.opacity(0.22), in: Capsule())
+                }
+
                 if event.isLive {
                     HStack(spacing: 5) {
                         Circle().fill(FjordTheme.liveRed).frame(width: 7, height: 7)
@@ -405,6 +422,7 @@ struct CompactMatchCard: View {
                     Text(event.statusText)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 if isPinned {
@@ -455,7 +473,7 @@ struct CompactMatchCard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    Text("Tap to assign channel")
+                    Text("Tap for Match Center & streams")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -492,89 +510,285 @@ struct CompactMatchCard: View {
     }
 }
 
+// MARK: - Match Center Sheet (Streams + Live Stats + Timeline + Lineups)
+
+enum MatchCenterTab: String, CaseIterable, Identifiable {
+    case streams = "Streams"
+    case stats = "Stats"
+    case timeline = "Timeline"
+    case lineups = "Lineups"
+    var id: String { rawValue }
+}
+
 struct EventChannelsSheet: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     let event: SportEvent
+
+    @State private var selectedTab: MatchCenterTab = .streams
     @State private var searchText = ""
+    @State private var searchResults: [Channel] = []
+    @State private var summary: MatchSummary?
+    @State private var isLoadingSummary: Bool = false
 
-    var matchedChannels: [Channel] {
-        ChannelMatcher.matchChannels(
-            for: event,
-            from: appState.filteredChannels,
-            manualOverrideID: appState.manualChannelOverrides[event.id],
-            preferredRegions: appState.selectedRegions,
-            prioritizeQuality: appState.qualityPriorityEnabled
-        )
-    }
-
-    var allFiltered: [Channel] {
-        if searchText.isEmpty { return [] }
-        return appState.filteredChannels.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText) ||
-            $0.group.localizedCaseInsensitiveContains(searchText)
-        }
+    private var matchedChannels: [Channel] {
+        appState.matchedChannels(for: event)
     }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("Auto-Matched Channels") {
-                    if matchedChannels.isEmpty {
-                        Text("No automatic matches found. Search below to fix & pin a channel manually.")
-                            .foregroundStyle(.secondary)
-                            .font(.subheadline)
-                    } else {
-                        ForEach(matchedChannels) { channel in
-                            Button {
-                                appState.play(channel)
-                                dismiss()
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(channel.displayName(clean: appState.cleanChannelNames))
-                                            .font(.headline)
-                                            .foregroundStyle(.white)
-                                        Text(channel.group)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "play.circle.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(FjordTheme.electricBlue)
-                                }
-                            }
-                        }
+            VStack(spacing: 0) {
+                // Match Scoreboard Banner
+                VStack(spacing: 8) {
+                    HStack {
+                        Text(event.league.displayName)
+                            .font(.caption2.bold())
+                            .foregroundStyle(FjordTheme.iceCyan)
+                        Spacer()
+                        Text(event.isLive ? "LIVE • \(event.statusText)" : event.statusText)
+                            .font(.caption2.bold())
+                            .foregroundStyle(event.isLive ? FjordTheme.liveRed : Color.secondary)
                     }
-                }
 
-                Section("Fix Channel (Pin Override)") {
-                    TextField("Search playlist...", text: $searchText)
-                    ForEach(Array(allFiltered.prefix(25))) { channel in
-                        Button {
-                            appState.setManualOverride(eventID: event.id, channelID: channel.id)
-                            appState.play(channel)
-                            dismiss()
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(channel.displayName(clean: appState.cleanChannelNames))
-                                    Text(channel.group).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "pin.fill").foregroundStyle(FjordTheme.iceCyan)
+                    HStack(spacing: 12) {
+                        VStack(spacing: 4) {
+                            AsyncImage(url: event.awayLogo) { img in
+                                img.resizable().scaledToFit()
+                            } placeholder: {
+                                Image(systemName: "shield.fill").foregroundStyle(.secondary)
                             }
+                            .frame(width: 34, height: 34)
+                            Text(event.awayTeam)
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+
+                        Text(appState.hideScores ? "— : —" : "\(event.awayScore) - \(event.homeScore)")
+                            .font(.title2.monospacedDigit().bold())
+                            .foregroundStyle(.white)
+
+                        VStack(spacing: 4) {
+                            AsyncImage(url: event.homeLogo) { img in
+                                img.resizable().scaledToFit()
+                            } placeholder: {
+                                Image(systemName: "shield.fill").foregroundStyle(.secondary)
+                            }
+                            .frame(width: 34, height: 34)
+                            Text(event.homeTeam)
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+
+                    if let venue = summary?.venue, !venue.isEmpty {
+                        Text(venue)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Picker("Match Center", selection: $selectedTab) {
+                        ForEach(MatchCenterTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
                         }
                     }
+                    .pickerStyle(.segmented)
+                }
+                .padding()
+                .background(FjordTheme.card)
+
+                switch selectedTab {
+                case .streams:
+                    streamsTab
+                case .stats:
+                    statsTab
+                case .timeline:
+                    timelineTab
+                case .lineups:
+                    lineupsTab
                 }
             }
-            .navigationTitle("\(event.awayTeam) vs \(event.homeTeam)")
+            .background(FjordTheme.canvas.ignoresSafeArea())
+            .navigationTitle("Match Center")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
                 }
             }
+            .task {
+                isLoadingSummary = true
+                summary = try? await SportsService.shared.fetchMatchSummary(for: event)
+                isLoadingSummary = false
+            }
+            .task(id: searchText) {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                searchResults = await appState.searchChannelsAsync(query: searchText, limit: 30)
+            }
+        }
+    }
+
+    private var streamsTab: some View {
+        List {
+            Section("Auto-Matched Channels") {
+                if matchedChannels.isEmpty {
+                    Text("No automatic matches found. Search below to fix & pin a channel manually.")
+                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                } else {
+                    ForEach(matchedChannels) { channel in
+                        Button {
+                            appState.play(channel, expand: true, forEvent: event)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(appState.displayName(for: channel))
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.white)
+                                    HStack(spacing: 6) {
+                                        Text(channel.group)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        ForEach(appState.qualityBadges(for: channel), id: \.self) { badge in
+                                            Text(badge)
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(FjordTheme.iceCyan)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(FjordTheme.electricBlue.opacity(0.2), in: Capsule())
+                                        }
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(FjordTheme.electricBlue)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("Fix Channel (Pin Override)") {
+                TextField("Search playlist...", text: $searchText)
+                ForEach(searchResults) { channel in
+                    Button {
+                        appState.setManualOverride(eventID: event.id, channelID: channel.id)
+                        appState.play(channel, expand: true, forEvent: event)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(appState.displayName(for: channel))
+                                Text(channel.group).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "pin.fill").foregroundStyle(FjordTheme.iceCyan)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statsTab: some View {
+        if isLoadingSummary {
+            Spacer()
+            ProgressView("Loading Match Stats...").tint(FjordTheme.iceCyan)
+            Spacer()
+        } else if let stats = summary?.stats, !stats.isEmpty {
+            List(stats) { row in
+                HStack {
+                    Text(row.awayValue)
+                        .font(.subheadline.monospacedDigit().bold())
+                        .foregroundStyle(.white)
+                        .frame(width: 68, alignment: .leading)
+                    Text(row.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    Text(row.homeValue)
+                        .font(.subheadline.monospacedDigit().bold())
+                        .foregroundStyle(FjordTheme.iceCyan)
+                        .frame(width: 68, alignment: .trailing)
+                }
+            }
+        } else {
+            Spacer()
+            ContentUnavailableView("No Stats Yet", systemImage: "chart.bar", description: Text("Team stats appear once the match begins."))
+            Spacer()
+        }
+    }
+
+    @ViewBuilder
+    private var timelineTab: some View {
+        if isLoadingSummary {
+            Spacer()
+            ProgressView("Loading Match Timeline...").tint(FjordTheme.iceCyan)
+            Spacer()
+        } else if let events = summary?.keyEvents, !events.isEmpty {
+            List(events) { item in
+                HStack(alignment: .top, spacing: 10) {
+                    Text(item.clock)
+                        .font(.caption.monospacedDigit().bold())
+                        .foregroundStyle(FjordTheme.iceCyan)
+                        .frame(width: 48, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                        if !item.detail.isEmpty && item.detail != item.title {
+                            Text(item.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } else {
+            Spacer()
+            ContentUnavailableView("No Timeline Events", systemImage: "clock", description: Text("Goals, cards, and scoring plays will appear here."))
+            Spacer()
+        }
+    }
+
+    @ViewBuilder
+    private var lineupsTab: some View {
+        if isLoadingSummary {
+            Spacer()
+            ProgressView("Loading Lineups...").tint(FjordTheme.iceCyan)
+            Spacer()
+        } else if let lineups = summary?.lineups, !lineups.isEmpty {
+            List {
+                ForEach(lineups) { team in
+                    Section(team.formation.isEmpty ? team.teamName : "\(team.teamName) (\(team.formation))") {
+                        ForEach(team.players.filter { $0.isStarter }) { player in
+                            HStack {
+                                Text(player.jersey.isEmpty ? "•" : "#\(player.jersey)")
+                                    .font(.caption.monospacedDigit().bold())
+                                    .foregroundStyle(FjordTheme.iceCyan)
+                                    .frame(width: 34, alignment: .leading)
+                                Text(player.name)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Text(player.position)
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Spacer()
+            ContentUnavailableView("Lineups Not Published", systemImage: "person.3", description: Text("Starting lineups typically post 60 minutes before kickoff."))
+            Spacer()
         }
     }
 }

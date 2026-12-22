@@ -18,20 +18,36 @@ final class PlaylistService {
         }
     }
 
-    func loadCachedChannels() -> [Channel] {
-        guard let data = try? Data(contentsOf: cacheURL),
-              let channels = try? JSONDecoder().decode([Channel].self, from: data) else {
-            return []
-        }
-        return channels
+    func loadCachedChannels() async -> [Channel] {
+        let url = cacheURL
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url),
+                  let channels = try? JSONDecoder().decode([Channel].self, from: data) else {
+                return []
+            }
+            return Self.deduplicate(channels)
+        }.value
     }
 
     func clearCache() {
         try? FileManager.default.removeItem(at: cacheURL)
     }
 
+    nonisolated static func deduplicate(_ channels: [Channel]) -> [Channel] {
+        var seen = Set<String>()
+        seen.reserveCapacity(channels.count)
+        var result: [Channel] = []
+        result.reserveCapacity(channels.count)
+        for ch in channels {
+            if seen.insert(ch.id).inserted {
+                result.append(ch)
+            }
+        }
+        return result
+    }
+
     private func makeRequest(url: URL, userAgent: String) -> URLRequest {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
         let ua = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
         if !ua.isEmpty {
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
@@ -47,20 +63,24 @@ final class PlaylistService {
                 throw URLError(.badURL)
             }
             let (data, _) = try await URLSession.shared.data(for: makeRequest(url: url, userAgent: ua))
-            guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
-                return []
-            }
-            return parseM3U(text, userAgent: ua.isEmpty ? nil : ua)
+            return await Task.detached(priority: .userInitiated) {
+                guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
+                    return []
+                }
+                return Self.parseM3U(text, playlistID: config.id.uuidString, userAgent: ua.isEmpty ? nil : ua)
+            }.value
 
         case .xtream:
             return try await fetchXtreamLiveChannels(config: config)
         }
     }
 
-    // MARK: - M3U / M3U8 Parser
-    func parseM3U(_ content: String, userAgent: String? = nil) -> [Channel] {
+    // MARK: - Fast M3U / M3U8 Parser (Zero Regexes, Strictly Unique IDs)
+    nonisolated static func parseM3U(_ content: String, playlistID: String = "m3u", userAgent: String? = nil) -> [Channel] {
         var channels: [Channel] = []
+        var seenIDs = Set<String>()
         let lines = content.components(separatedBy: .newlines)
+        channels.reserveCapacity(lines.count / 2)
 
         var currentName: String?
         var currentLogo: URL?
@@ -72,9 +92,13 @@ final class PlaylistService {
             if line.isEmpty { continue }
 
             if line.hasPrefix("#EXTINF:") {
-                currentLogo = extractAttribute("tvg-logo", from: line).flatMap { URL(string: $0) }
-                currentGroup = extractAttribute("group-title", from: line) ?? "Uncategorized"
-                currentTvgID = extractAttribute("tvg-id", from: line)
+                if let logoStr = extractAttributeFast("tvg-logo", from: line), !logoStr.isEmpty {
+                    currentLogo = URL(string: logoStr)
+                } else {
+                    currentLogo = nil
+                }
+                currentGroup = extractAttributeFast("group-title", from: line) ?? "Uncategorized"
+                currentTvgID = extractAttributeFast("tvg-id", from: line)
 
                 if let commaIndex = line.lastIndex(of: ",") {
                     currentName = String(line[line.index(after: commaIndex)...]).trimmingCharacters(in: .whitespaces)
@@ -83,19 +107,22 @@ final class PlaylistService {
                 }
             } else if !line.hasPrefix("#"), let streamURL = URL(string: line) {
                 let name = currentName ?? "Channel \(channels.count + 1)"
-                let id = "\(name)-\(streamURL.absoluteString)"
-                channels.append(
-                    Channel(
-                        id: id,
-                        name: name,
-                        streamURL: streamURL,
-                        logoURL: currentLogo,
-                        group: currentGroup.isEmpty ? "Uncategorized" : currentGroup,
-                        epgID: currentTvgID,
-                        nowPlaying: nil,
-                        userAgent: userAgent
+                let baseID = "\(playlistID)-\(name)-\(streamURL.absoluteString)"
+                // Skip exact duplicate entries from messy M3U lists so IDs are 100% unique
+                if seenIDs.insert(baseID).inserted {
+                    channels.append(
+                        Channel(
+                            id: baseID,
+                            name: name,
+                            streamURL: streamURL,
+                            logoURL: currentLogo,
+                            group: currentGroup.isEmpty ? "Uncategorized" : currentGroup,
+                            epgID: currentTvgID,
+                            nowPlaying: nil,
+                            userAgent: userAgent
+                        )
                     )
-                )
+                }
                 currentName = nil
                 currentLogo = nil
                 currentGroup = "Uncategorized"
@@ -105,13 +132,12 @@ final class PlaylistService {
         return channels
     }
 
-    private func extractAttribute(_ name: String, from line: String) -> String? {
-        let pattern = "\(name)=\"([^\"]*)\""
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
-        let range = NSRange(line.startIndex..., in: line)
-        guard let match = regex.firstMatch(in: line, range: range),
-              let attrRange = Range(match.range(at: 1), in: line) else { return nil }
-        return String(line[attrRange])
+    nonisolated private static func extractAttributeFast(_ name: String, from line: String) -> String? {
+        let token = "\(name)=\""
+        guard let startRange = line.range(of: token, options: [.caseInsensitive]) else { return nil }
+        let after = startRange.upperBound
+        guard let endQuote = line[after...].firstIndex(of: "\"") else { return nil }
+        return String(line[after..<endQuote])
     }
 
     // MARK: - Xtream Codes API
@@ -146,28 +172,39 @@ final class PlaylistService {
 
         let (cBytes, _) = try await catData
         let (sBytes, _) = try await streamData
-
-        let categories = (try? JSONDecoder().decode([XtreamCategory].self, from: cBytes)) ?? []
-        let categoryMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.category_id, $0.category_name) })
-        let streams = try JSONDecoder().decode([XtreamStream].self, from: sBytes)
-
         let ext = config.xtreamFormat.rawValue
+        let configID = config.id.uuidString
 
-        return streams.compactMap { stream in
-            guard let url = URL(string: "\(base)/live/\(user)/\(pass)/\(stream.stream_id).\(ext)") else { return nil }
-            let groupName = stream.category_id.flatMap { categoryMap[$0] } ?? "Live TV"
-            let logoURL = stream.stream_icon.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+        return try await Task.detached(priority: .userInitiated) {
+            let categories = (try? JSONDecoder().decode([XtreamCategory].self, from: cBytes)) ?? []
+            let categoryMap = Dictionary(categories.map { ($0.category_id, $0.category_name) }, uniquingKeysWith: { first, _ in first })
+            let streams = try JSONDecoder().decode([XtreamStream].self, from: sBytes)
 
-            return Channel(
-                id: "xtream-\(config.id.uuidString)-\(stream.stream_id)",
-                name: stream.name,
-                streamURL: url,
-                logoURL: logoURL,
-                group: groupName,
-                epgID: stream.epg_channel_id,
-                nowPlaying: nil,
-                userAgent: ua.isEmpty ? nil : ua
-            )
-        }
+            var seen = Set<String>()
+            var result: [Channel] = []
+            result.reserveCapacity(streams.count)
+
+            for stream in streams {
+                let id = "xtream-\(configID)-\(stream.stream_id)"
+                guard seen.insert(id).inserted,
+                      let url = URL(string: "\(base)/live/\(user)/\(pass)/\(stream.stream_id).\(ext)") else { continue }
+                let groupName = stream.category_id.flatMap { categoryMap[$0] } ?? "Live TV"
+                let logoURL = stream.stream_icon.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+
+                result.append(
+                    Channel(
+                        id: id,
+                        name: stream.name,
+                        streamURL: url,
+                        logoURL: logoURL,
+                        group: groupName,
+                        epgID: stream.epg_channel_id,
+                        nowPlaying: nil,
+                        userAgent: ua.isEmpty ? nil : ua
+                    )
+                )
+            }
+            return result
+        }.value
     }
 }

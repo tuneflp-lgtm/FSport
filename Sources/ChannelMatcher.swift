@@ -3,16 +3,17 @@ import Foundation
 struct ChannelMatcher {
     static func matchChannels(
         for event: SportEvent,
-        from channels: [Channel],
+        from indexed: [IndexedChannel],
         manualOverrideID: String?,
         preferredRegions: Set<RegionFilter> = [],
         prioritizeQuality: Bool = true
     ) -> [Channel] {
         if let overrideID = manualOverrideID,
-           let pinned = channels.first(where: { $0.id == overrideID }) {
+           let pinned = indexed.first(where: { $0.channel.id == overrideID })?.channel {
             let others = scoreAndSort(
                 event: event,
-                channels: channels.filter { $0.id != overrideID },
+                indexed: indexed,
+                excludingID: overrideID,
                 preferredRegions: preferredRegions,
                 prioritizeQuality: prioritizeQuality
             )
@@ -20,7 +21,8 @@ struct ChannelMatcher {
         }
         return scoreAndSort(
             event: event,
-            channels: channels,
+            indexed: indexed,
+            excludingID: nil,
             preferredRegions: preferredRegions,
             prioritizeQuality: prioritizeQuality
         )
@@ -28,7 +30,8 @@ struct ChannelMatcher {
 
     private static func scoreAndSort(
         event: SportEvent,
-        channels: [Channel],
+        indexed: [IndexedChannel],
+        excludingID: String?,
         preferredRegions: Set<RegionFilter>,
         prioritizeQuality: Bool
     ) -> [Channel] {
@@ -39,8 +42,9 @@ struct ChannelMatcher {
 
         var scored: [(channel: Channel, score: Int)] = []
 
-        for channel in channels {
-            let haystack = "\(channel.name) \(channel.group) \(channel.nowPlaying ?? "")".lowercased()
+        for item in indexed {
+            if let excludingID, item.channel.id == excludingID { continue }
+            let haystack = item.haystackLower
             var score = 0
 
             // Strong match: team names in channel title or EPG
@@ -58,44 +62,36 @@ struct ChannelMatcher {
             }
 
             if score >= 20 {
-                // Boost preferred countries/languages
-                if !preferredRegions.isEmpty {
-                    let chRegions = ChannelNameCleaner.detectedRegions(name: channel.name, group: channel.group)
-                    if !chRegions.isDisjoint(with: preferredRegions) {
-                        score += 18
-                    }
+                if !preferredRegions.isEmpty && !item.regions.isDisjoint(with: preferredRegions) {
+                    score += 18
                 }
-                // Boost 4K / UHD / FHD / 60FPS feeds
                 if prioritizeQuality {
-                    score += ChannelNameCleaner.qualityScore(for: channel.name)
+                    score += item.qualityScore
                 }
-                scored.append((channel, score))
+                scored.append((item.channel, score))
             }
         }
 
         return scored
             .sorted { $0.score > $1.score }
-            .prefix(10)
+            .prefix(12)
             .map { $0.channel }
     }
 
-    static func detectLeagueNetworks(from channels: [Channel], prioritizeQuality: Bool = true) -> [Channel] {
+    static func detectLeagueNetworks(from indexed: [IndexedChannel], prioritizeQuality: Bool = true) -> [Channel] {
         let networkKeywords = [
             "nfl network", "nfl redzone", "nba tv", "nhl network", "mlb network",
             "espn", "sky sports", "tnt sports", "cbs sports", "fox sports", "fs1", "fs2",
             "nbc sports", "usa network", "bein sports", "dazn", "nwsl", "ion",
             "tennis channel", "golf channel", "ufc", "f1", "formula 1", "premier sports", "tsn", "sportsnet"
         ]
-        let matched = channels.filter { channel in
-            let lower = "\(channel.name) \(channel.group)".lowercased()
-            return networkKeywords.contains { lower.contains($0) }
+        let matched = indexed.filter { item in
+            networkKeywords.contains { item.haystackLower.contains($0) }
         }
         if prioritizeQuality {
-            return Array(matched.sorted {
-                ChannelNameCleaner.qualityScore(for: $0.name) > ChannelNameCleaner.qualityScore(for: $1.name)
-            }.prefix(60))
+            return Array(matched.sorted { $0.qualityScore > $1.qualityScore }.prefix(60).map { $0.channel })
         }
-        return Array(matched.prefix(60))
+        return Array(matched.prefix(60).map { $0.channel })
     }
 
     private static func normalize(_ text: String) -> [String] {

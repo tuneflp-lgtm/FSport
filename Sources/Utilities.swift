@@ -44,39 +44,47 @@ final class VPNMonitor: ObservableObject {
     }
 }
 
-// MARK: - Channel Name Cleanup & Quality/Region Tagging
+// MARK: - Channel Name Cleanup & Quality/Region Tagging (Pre-compiled Regexes for Fast Large Playlists)
 
 struct ChannelNameCleaner {
+    private static let prefixRegexes: [NSRegularExpression] = [
+        try? NSRegularExpression(pattern: #"^\s*[\[\(]?[A-Z]{2,4}[\]\)]?\s*[:|\-–—]\s*"#, options: [.caseInsensitive]),
+        try? NSRegularExpression(pattern: #"^\s*(VIP|RAW|HEVC|UHD|FHD|HD|SD|4K|60FPS|BACKUP|LIVE)\s*[:|\-–—]\s*"#, options: [.caseInsensitive])
+    ].compactMap { $0 }
+
+    private static let noiseRegexes: [NSRegularExpression] = [
+        try? NSRegularExpression(pattern: #"\b(RAW|HEVC|H\.?265|H\.?264|VIP|MULTI-SUB|4K|UHD|FHD|HD|SD|60\s?FPS|50\s?FPS|1080P|720P)\b"#, options: [.caseInsensitive]),
+        try? NSRegularExpression(pattern: #"[\|\[\]\(\)]"#, options: [])
+    ].compactMap { $0 }
+
+    private static let whitespaceRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\s{2,}"#, options: [])
+    private static let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-:|•"))
+
+    private static let sportsHints: [String] = [
+        "sport", "ppv", "epl", "premier", "ucl", "uefa", "nwsl", "wsl", "mls",
+        "nfl", "nba", "wnba", "nhl", "mlb", "ufc", "mma", "f1", "formula",
+        "tennis", "golf", "pga", "soccer", "football", "boxing", "dazn", "espn",
+        "sky sports", "tnt sports", "bein", "peacock", "paramount", "redzone"
+    ]
+
     static func cleanedName(_ raw: String) -> String {
         var text = raw
-        // Strip leading country/region prefixes like "US | ", "UK: ", "[EN] ", "VIP - "
-        let prefixPatterns = [
-            #"^\s*[\[\(]?[A-Z]{2,4}[\]\)]?\s*[:|\-–—]\s*"#,
-            #"^\s*(VIP|RAW|HEVC|UHD|FHD|HD|SD|4K|60FPS|BACKUP|LIVE)\s*[:|\-–—]\s*"#
-        ]
-        for pattern in prefixPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(text.startIndex..., in: text)
-                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
-            }
+        for regex in prefixRegexes {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
         }
 
-        // Strip trailing bracketed/tagged quality words that we display as pills instead
-        let noiseTokens = [
-            #"\b(RAW|HEVC|H\.?265|H\.?264|VIP|MULTI-SUB|4K|UHD|FHD|HD|SD|60\s?FPS|50\s?FPS|1080P|720P)\b"#,
-            #"[\|\[\]\(\)]"#
-        ]
-        for pattern in noiseTokens {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(text.startIndex..., in: text)
-                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
-            }
+        for regex in noiseRegexes {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
         }
 
-        let collapsed = text
-            .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-:|•")))
+        if let ws = whitespaceRegex {
+            let range = NSRange(text.startIndex..., in: text)
+            text = ws.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
+        }
 
+        let collapsed = text.trimmingCharacters(in: trimChars)
         return collapsed.isEmpty ? raw : collapsed
     }
 
@@ -127,13 +135,7 @@ struct ChannelNameCleaner {
 
     static func isSportsOrEventGroup(_ group: String, name: String) -> Bool {
         let lower = "\(group) \(name)".lowercased()
-        let hints = [
-            "sport", "ppv", "epl", "premier", "ucl", "uefa", "nwsl", "wsl", "mls",
-            "nfl", "nba", "wnba", "nhl", "mlb", "ufc", "mma", "f1", "formula",
-            "tennis", "golf", "pga", "soccer", "football", "boxing", "dazn", "espn",
-            "sky sports", "tnt sports", "bein", "peacock", "paramount", "redzone"
-        ]
-        return hints.contains { lower.contains($0) }
+        return sportsHints.contains { lower.contains($0) }
     }
 }
 

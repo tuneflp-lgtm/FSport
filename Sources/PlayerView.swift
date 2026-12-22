@@ -6,7 +6,30 @@ import AVFoundation
 import MobileVLCKit
 #endif
 
-// MARK: - Fullscreen Player
+// MARK: - PiP Session Holder (keeps AVPlayer + PiP alive if SwiftUI dismisses while PiP is active)
+
+@MainActor
+final class PiPRetainer {
+    static let shared = PiPRetainer()
+    var activePlayer: AVPlayer?
+    var activePiPController: AVPictureInPictureController?
+    var onRestorePlayerUI: (() -> Void)?
+    private init() {}
+
+    func retain(player: AVPlayer?, pip: AVPictureInPictureController?) {
+        activePlayer = player
+        activePiPController = pip
+    }
+
+    func releaseIfInactive() {
+        if activePiPController?.isPictureInPictureActive != true {
+            activePlayer = nil
+            activePiPController = nil
+        }
+    }
+}
+
+// MARK: - Fullscreen Player (Level 2 Dual Engine + Portrait PiP + Backup Feeds Switcher)
 
 struct PlayerView: View {
     @EnvironmentObject var appState: AppState
@@ -17,11 +40,15 @@ struct PlayerView: View {
     @State private var isMuted: Bool = false
     @State private var showControls: Bool = true
     @State private var reloadToken: UUID = UUID()
+    @State private var pipToggleTrigger: UUID? = nil
+    @State private var pendingPiPAfterSwitch: Bool = false
+    @State private var isPiPActive: Bool = false
     @State private var audioTracks: [PlayerTrack] = []
     @State private var subtitleTracks: [PlayerTrack] = []
     @State private var selectedAudioTrackID: String?
     @State private var selectedSubtitleTrackID: String?
     @State private var showTracksSheet: Bool = false
+    @State private var showFeedsSheet: Bool = false
     @State private var statusMessage: String?
 
     var body: some View {
@@ -34,15 +61,23 @@ struct PlayerView: View {
                 aspectMode: aspectMode,
                 isMuted: isMuted,
                 reloadToken: reloadToken,
+                pipToggleTrigger: pipToggleTrigger,
                 selectedAudioTrackID: selectedAudioTrackID,
                 selectedSubtitleTrackID: selectedSubtitleTrackID,
-                showsNativeControls: activeEngine == .avplayer,
+                showsNativeControls: false,
                 onTracksLoaded: { audio, subs in
                     audioTracks = audio
                     subtitleTracks = subs
                 },
                 onStatusChange: { msg in
                     statusMessage = msg
+                    if pendingPiPAfterSwitch && msg == nil && activeEngine == .avplayer {
+                        pendingPiPAfterSwitch = false
+                        pipToggleTrigger = UUID()
+                    }
+                },
+                onPiPStateChange: { active in
+                    isPiPActive = active
                 }
             )
             .ignoresSafeArea()
@@ -56,27 +91,35 @@ struct PlayerView: View {
             if showControls {
                 VStack {
                     // Top bar
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Button {
                             appState.isPlayerExpanded = false
                         } label: {
                             Image(systemName: "chevron.down")
                                 .font(.headline.bold())
                                 .foregroundStyle(.white)
-                                .frame(width: 38, height: 38)
+                                .frame(width: 36, height: 36)
                                 .background(.ultraThinMaterial, in: Circle())
                         }
                         .buttonStyle(.plain)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(channel.displayName(clean: appState.cleanChannelNames))
-                                .font(.headline)
+                            Text(appState.displayName(for: channel))
+                                .font(.subheadline.bold())
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                             HStack(spacing: 6) {
-                                Text(channel.group)
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.white.opacity(0.75))
+                                if let ev = appState.activeEvent {
+                                    Text("\(ev.awayTeam) vs \(ev.homeTeam)")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(FjordTheme.iceCyan)
+                                        .lineLimit(1)
+                                } else {
+                                    Text(channel.group)
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.white.opacity(0.75))
+                                        .lineLimit(1)
+                                }
                                 if let statusMessage {
                                     Text("• \(statusMessage)")
                                         .font(.caption2.bold())
@@ -87,15 +130,52 @@ struct PlayerView: View {
 
                         Spacer()
 
+                        // In-Player Backup Feeds Switcher (shown when playing a Sports Hub match)
+                        if appState.activeEventFeeds.count > 1 {
+                            Button {
+                                showFeedsSheet = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                        .font(.caption2)
+                                    Text("Feeds (\(appState.activeEventFeeds.count))")
+                                        .font(.caption2.bold())
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(FjordTheme.matchGreen.opacity(0.85), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // Portrait & Landscape Picture-in-Picture Button
+                        Button {
+                            if activeEngine == .vlc {
+                                activeEngine = .avplayer
+                                pendingPiPAfterSwitch = true
+                                reloadToken = UUID()
+                            } else {
+                                pipToggleTrigger = UUID()
+                            }
+                        } label: {
+                            Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isPiPActive ? FjordTheme.iceCyan : Color.white)
+                                .frame(width: 34, height: 34)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
                         // Engine Switcher (AVPlayer <-> VLCKit)
                         Button {
                             activeEngine = (activeEngine == .vlc) ? .avplayer : .vlc
                             reloadToken = UUID()
                         } label: {
                             Text(activeEngine == .vlc ? "VLC" : "AVP")
-                                .font(.caption.bold())
+                                .font(.caption2.bold())
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(FjordTheme.electricBlue.opacity(0.85), in: Capsule())
                         }
@@ -109,9 +189,9 @@ struct PlayerView: View {
                             }
                         } label: {
                             Text(aspectMode.rawValue)
-                                .font(.caption.bold())
+                                .font(.caption2.bold())
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(.ultraThinMaterial, in: Capsule())
                         }
@@ -122,15 +202,20 @@ struct PlayerView: View {
                             showTracksSheet = true
                         } label: {
                             Image(systemName: "captions.bubble.fill")
-                                .font(.subheadline)
+                                .font(.caption)
                                 .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
+                                .frame(width: 34, height: 34)
                                 .background(.ultraThinMaterial, in: Circle())
                         }
                         .buttonStyle(.plain)
 
                         // Multi-View + External Player Menu
                         Menu {
+                            Button {
+                                isMuted.toggle()
+                            } label: {
+                                Label(isMuted ? "Unmute" : "Mute", systemImage: isMuted ? "speaker.wave.2" : "speaker.slash")
+                            }
                             Button {
                                 reloadToken = UUID()
                             } label: {
@@ -140,7 +225,7 @@ struct PlayerView: View {
                                 appState.isPlayerExpanded = false
                                 appState.isMultiViewPresented = true
                             } label: {
-                                Label("Open in 2-Screen Multi-View", systemImage: "rectangle.split.2x1")
+                                Label("Open in Multi-View", systemImage: "rectangle.split.2x2")
                             }
                             Divider()
                             ForEach(ExternalPlayerApp.allCases) { ext in
@@ -154,13 +239,14 @@ struct PlayerView: View {
                             Image(systemName: "ellipsis")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
+                                .frame(width: 34, height: 34)
                                 .background(.ultraThinMaterial, in: Circle())
                         }
                     }
-                    .padding()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 14)
                     .background(
-                        LinearGradient(colors: [Color.black.opacity(0.75), Color.clear], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: [Color.black.opacity(0.8), Color.clear], startPoint: .top, endPoint: .bottom)
                     )
 
                     Spacer()
@@ -178,6 +264,9 @@ struct PlayerView: View {
         .onAppear {
             activeEngine = appState.resolvedEngine(for: channel)
             aspectMode = appState.defaultAspectMode
+            PiPRetainer.shared.onRestorePlayerUI = {
+                appState.isPlayerExpanded = true
+            }
         }
         .onChange(of: channel.id) { _, _ in
             activeEngine = appState.resolvedEngine(for: channel)
@@ -194,6 +283,70 @@ struct PlayerView: View {
             )
             .presentationDetents([.medium])
         }
+        .sheet(isPresented: $showFeedsSheet) {
+            BackupFeedsSheet(currentChannel: channel)
+                .environmentObject(appState)
+                .presentationDetents([.medium])
+        }
+    }
+}
+
+// MARK: - In-Player Backup Feeds Switcher Sheet
+
+struct BackupFeedsSheet: View {
+    @EnvironmentObject var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    let currentChannel: Channel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(appState.activeEvent.map { "\($0.awayTeam) vs \($0.homeTeam) Feeds" } ?? "Matched Feeds") {
+                    ForEach(appState.activeEventFeeds) { feed in
+                        let isCurrent = feed.id == currentChannel.id
+                        Button {
+                            appState.play(feed, expand: true, forEvent: appState.activeEvent)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(appState.displayName(for: feed))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(isCurrent ? FjordTheme.iceCyan : Color.white)
+                                    HStack(spacing: 6) {
+                                        Text(feed.group)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        ForEach(appState.qualityBadges(for: feed), id: \.self) { badge in
+                                            Text(badge)
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(FjordTheme.iceCyan)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(FjordTheme.electricBlue.opacity(0.22), in: Capsule())
+                                        }
+                                    }
+                                }
+                                Spacer()
+                                if isCurrent {
+                                    Image(systemName: "waveform")
+                                        .foregroundStyle(FjordTheme.iceCyan)
+                                } else {
+                                    Image(systemName: "play.circle.fill")
+                                        .foregroundStyle(FjordTheme.electricBlue)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Switch Backup Feed")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
     }
 }
 
@@ -206,11 +359,13 @@ struct DualEnginePlayerSurface: View {
     let aspectMode: VideoAspectMode
     let isMuted: Bool
     let reloadToken: UUID
+    var pipToggleTrigger: UUID? = nil
     var selectedAudioTrackID: String? = nil
     var selectedSubtitleTrackID: String? = nil
     var showsNativeControls: Bool = false
     var onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)? = nil
     var onStatusChange: ((String?) -> Void)? = nil
+    var onPiPStateChange: ((Bool) -> Void)? = nil
 
     var body: some View {
         Group {
@@ -230,7 +385,7 @@ struct DualEnginePlayerSurface: View {
                     onStatusChange: onStatusChange
                 )
                 #else
-                AVPlayerRepresentable(
+                AVPlayerLayerRepresentable(
                     url: channel.streamURL,
                     userAgent: channel.userAgent ?? "",
                     bufferSeconds: Double(appState.bufferPreset.rawValue),
@@ -239,16 +394,17 @@ struct DualEnginePlayerSurface: View {
                     autoReconnectSeconds: appState.autoReconnectSeconds,
                     aspectMode: aspectMode,
                     isMuted: isMuted,
-                    showsPlaybackControls: showsNativeControls,
                     reloadToken: reloadToken,
+                    pipToggleTrigger: pipToggleTrigger,
                     selectedAudioTrackID: selectedAudioTrackID,
                     selectedSubtitleTrackID: selectedSubtitleTrackID,
                     onTracksLoaded: onTracksLoaded,
-                    onStatusChange: onStatusChange
+                    onStatusChange: onStatusChange,
+                    onPiPStateChange: onPiPStateChange
                 )
                 #endif
             } else {
-                AVPlayerRepresentable(
+                AVPlayerLayerRepresentable(
                     url: channel.streamURL,
                     userAgent: channel.userAgent ?? "",
                     bufferSeconds: Double(appState.bufferPreset.rawValue),
@@ -257,12 +413,13 @@ struct DualEnginePlayerSurface: View {
                     autoReconnectSeconds: appState.autoReconnectSeconds,
                     aspectMode: aspectMode,
                     isMuted: isMuted,
-                    showsPlaybackControls: showsNativeControls,
                     reloadToken: reloadToken,
+                    pipToggleTrigger: pipToggleTrigger,
                     selectedAudioTrackID: selectedAudioTrackID,
                     selectedSubtitleTrackID: selectedSubtitleTrackID,
                     onTracksLoaded: onTracksLoaded,
-                    onStatusChange: onStatusChange
+                    onStatusChange: onStatusChange,
+                    onPiPStateChange: onPiPStateChange
                 )
             }
         }
@@ -290,9 +447,19 @@ private struct AspectModeContainerModifier: ViewModifier {
     }
 }
 
-// MARK: - Native AVPlayerViewController Representable (PiP + Buffer + Auto-Reconnect + Tracks)
+// MARK: - Custom AVPlayerLayer UIView for Reliable Portrait & Landscape PiP
 
-struct AVPlayerRepresentable: UIViewControllerRepresentable {
+final class PiPPlayerContainerView: UIView {
+    override class var layerClass: AnyClass {
+        AVPlayerLayer.self
+    }
+
+    var playerLayer: AVPlayerLayer {
+        layer as! AVPlayerLayer
+    }
+}
+
+struct AVPlayerLayerRepresentable: UIViewRepresentable {
     let url: URL
     let userAgent: String
     let bufferSeconds: Double
@@ -301,24 +468,22 @@ struct AVPlayerRepresentable: UIViewControllerRepresentable {
     let autoReconnectSeconds: Int
     let aspectMode: VideoAspectMode
     let isMuted: Bool
-    let showsPlaybackControls: Bool
     let reloadToken: UUID
+    let pipToggleTrigger: UUID?
     let selectedAudioTrackID: String?
     let selectedSubtitleTrackID: String?
     let onTracksLoaded: (([PlayerTrack], [PlayerTrack]) -> Void)?
     let onStatusChange: ((String?) -> Void)?
+    let onPiPStateChange: ((Bool) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.allowsPictureInPicturePlayback = true
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
-        controller.showsPlaybackControls = showsPlaybackControls
-        controller.view.backgroundColor = .black
-        context.coordinator.controller = controller
+    func makeUIView(context: Context) -> PiPPlayerContainerView {
+        let view = PiPPlayerContainerView()
+        view.backgroundColor = .black
+        context.coordinator.attach(to: view, onPiPStateChange: onPiPStateChange)
         context.coordinator.loadStream(
             url: url,
             userAgent: userAgent,
@@ -331,15 +496,14 @@ struct AVPlayerRepresentable: UIViewControllerRepresentable {
             onTracksLoaded: onTracksLoaded,
             onStatusChange: onStatusChange
         )
-        return controller
+        return view
     }
 
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        uiViewController.showsPlaybackControls = showsPlaybackControls
+    func updateUIView(_ uiView: PiPPlayerContainerView, context: Context) {
         switch aspectMode {
-        case .fit: uiViewController.videoGravity = .resizeAspect
-        case .fill: uiViewController.videoGravity = .resizeAspectFill
-        case .wide16x9: uiViewController.videoGravity = .resize
+        case .fit: uiView.playerLayer.videoGravity = .resizeAspect
+        case .fill: uiView.playerLayer.videoGravity = .resizeAspectFill
+        case .wide16x9: uiView.playerLayer.videoGravity = .resize
         }
         context.coordinator.player?.isMuted = isMuted
         context.coordinator.applySelectedTracks(audioID: selectedAudioTrackID, subtitleID: selectedSubtitleTrackID)
@@ -358,23 +522,62 @@ struct AVPlayerRepresentable: UIViewControllerRepresentable {
                 onStatusChange: onStatusChange
             )
         }
+
+        if let trigger = pipToggleTrigger, trigger != context.coordinator.lastPiPTrigger {
+            context.coordinator.lastPiPTrigger = trigger
+            context.coordinator.togglePiP()
+        }
     }
 
-    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: PiPPlayerContainerView, coordinator: Coordinator) {
         coordinator.teardown()
     }
 
-    final class Coordinator {
-        weak var controller: AVPlayerViewController?
+    final class Coordinator: NSObject, AVPictureInPictureControllerDelegate {
+        weak var containerView: PiPPlayerContainerView?
         var player: AVPlayer?
+        var pipController: AVPictureInPictureController?
         var currentURL: URL?
         var currentReloadToken: UUID?
+        var lastPiPTrigger: UUID?
+        private var onPiPStateChange: ((Bool) -> Void)?
         private var stallTimer: Timer?
         private var stallElapsed: Int = 0
         private var audibleGroup: AVMediaSelectionGroup?
         private var legibleGroup: AVMediaSelectionGroup?
         private var lastAudioID: String?
         private var lastSubtitleID: String?
+
+        func attach(to view: PiPPlayerContainerView, onPiPStateChange: ((Bool) -> Void)?) {
+            self.containerView = view
+            self.onPiPStateChange = onPiPStateChange
+            let avPlayer = AVPlayer()
+            self.player = avPlayer
+            view.playerLayer.player = avPlayer
+            view.playerLayer.videoGravity = .resizeAspect
+
+            if AVPictureInPictureController.isPictureInPictureSupported() {
+                let pip = AVPictureInPictureController(playerLayer: view.playerLayer)
+                pip?.delegate = self
+                pip?.canStartPictureInPictureAutomaticallyFromInline = true
+                self.pipController = pip
+            }
+        }
+
+        func togglePiP() {
+            guard let pip = pipController else { return }
+            if pip.isPictureInPictureActive {
+                pip.stopPictureInPicture()
+            } else if pip.isPictureInPicturePossible {
+                pip.startPictureInPicture()
+            } else {
+                // Retry briefly once video frames render
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    guard let pip = self?.pipController, pip.isPictureInPicturePossible, !pip.isPictureInPictureActive else { return }
+                    pip.startPictureInPicture()
+                }
+            }
+        }
 
         func loadStream(
             url: URL,
@@ -407,7 +610,7 @@ struct AVPlayerRepresentable: UIViewControllerRepresentable {
             avPlayer.isMuted = isMuted
             avPlayer.replaceCurrentItem(with: item)
             player = avPlayer
-            controller?.player = avPlayer
+            containerView?.playerLayer.player = avPlayer
             avPlayer.play()
 
             DispatchQueue.main.async { onStatusChange?("Buffering...") }
@@ -481,9 +684,42 @@ struct AVPlayerRepresentable: UIViewControllerRepresentable {
             }
         }
 
+        // MARK: - AVPictureInPictureControllerDelegate
+
+        func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                PiPRetainer.shared.retain(player: self?.player, pip: pictureInPictureController)
+                self?.onPiPStateChange?(true)
+            }
+        }
+
+        func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                self?.onPiPStateChange?(false)
+                PiPRetainer.shared.releaseIfInactive()
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            Task { @MainActor in
+                PiPRetainer.shared.onRestorePlayerUI?()
+                completionHandler(true)
+            }
+        }
+
         func teardown() {
             stallTimer?.invalidate()
             stallTimer = nil
+            // Keep stream playing if floating in Picture-in-Picture
+            if pipController?.isPictureInPictureActive == true {
+                Task { @MainActor [weak self] in
+                    PiPRetainer.shared.retain(player: self?.player, pip: self?.pipController)
+                }
+                return
+            }
             player?.pause()
             player?.replaceCurrentItem(with: nil)
         }
@@ -746,16 +982,17 @@ struct TrackSelectionSheet: View {
     }
 }
 
-// MARK: - 2-Screen Multi-View Player
+// MARK: - 2-Screen & 4-Screen Quad Multi-View Player
 
 struct MultiViewPlayerView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var focusedSlot: Int = 1
+    @State private var isQuadMode: Bool = false
+    @State private var focusedSlot: Int = 0
     @State private var pickerSlot: Int?
     @State private var searchText: String = ""
-    @State private var reload1 = UUID()
-    @State private var reload2 = UUID()
+    @State private var searchResults: [Channel] = []
+    @State private var reloadTokens: [UUID] = [UUID(), UUID(), UUID(), UUID()]
 
     var body: some View {
         GeometryReader { geo in
@@ -765,15 +1002,15 @@ struct MultiViewPlayerView: View {
                 FjordTheme.canvas.ignoresSafeArea()
 
                 VStack(spacing: 8) {
-                    HStack {
+                    HStack(spacing: 10) {
                         Button {
                             appState.isMultiViewPresented = false
                             dismiss()
                         } label: {
                             Label("Close", systemImage: "xmark.circle.fill")
-                                .font(.subheadline.bold())
+                                .font(.caption.bold())
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
                                 .background(FjordTheme.cardElevated, in: Capsule())
                         }
@@ -781,22 +1018,43 @@ struct MultiViewPlayerView: View {
 
                         Spacer()
 
-                        Text("MULTI-VIEW (TAP SCREEN FOR AUDIO)")
+                        Text(isQuadMode ? "QUAD 4-SCREEN" : "DUAL 2-SCREEN")
                             .font(.caption2.bold())
                             .tracking(1.2)
                             .foregroundStyle(FjordTheme.iceCyan)
 
                         Spacer()
 
+                        // Toggle 2-Screen vs 4-Screen Quad Grid
                         Button {
-                            let temp = appState.activeChannel
-                            appState.activeChannel = appState.secondaryChannel
-                            appState.secondaryChannel = temp
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isQuadMode.toggle()
+                                if !isQuadMode && focusedSlot > 1 { focusedSlot = 0 }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isQuadMode ? "rectangle.split.2x1.fill" : "rectangle.split.2x2.fill")
+                                Text(isQuadMode ? "2x" : "4x")
+                            }
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(FjordTheme.electricBlue.opacity(0.85), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            let temp = appState.multiViewChannels[0]
+                            appState.multiViewChannels[0] = appState.multiViewChannels[1]
+                            appState.multiViewChannels[1] = temp
+                            appState.activeChannel = appState.multiViewChannels[0]
+                            appState.secondaryChannel = appState.multiViewChannels[1]
                         } label: {
                             Image(systemName: "arrow.left.arrow.right")
-                                .font(.subheadline.bold())
+                                .font(.caption.bold())
                                 .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 32, height: 32)
                                 .background(FjordTheme.cardElevated, in: Circle())
                         }
                         .buttonStyle(.plain)
@@ -804,17 +1062,30 @@ struct MultiViewPlayerView: View {
                     .padding(.horizontal)
                     .padding(.top, 8)
 
-                    if isLandscape {
+                    if isQuadMode {
+                        VStack(spacing: 6) {
+                            HStack(spacing: 6) {
+                                slotView(slot: 0)
+                                slotView(slot: 1)
+                            }
+                            HStack(spacing: 6) {
+                                slotView(slot: 2)
+                                slotView(slot: 3)
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 8)
+                    } else if isLandscape {
                         HStack(spacing: 8) {
-                            slotView(slot: 1, channel: appState.activeChannel, reload: reload1)
-                            slotView(slot: 2, channel: appState.secondaryChannel, reload: reload2)
+                            slotView(slot: 0)
+                            slotView(slot: 1)
                         }
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
                     } else {
                         VStack(spacing: 8) {
-                            slotView(slot: 1, channel: appState.activeChannel, reload: reload1)
-                            slotView(slot: 2, channel: appState.secondaryChannel, reload: reload2)
+                            slotView(slot: 0)
+                            slotView(slot: 1)
                         }
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
@@ -822,25 +1093,31 @@ struct MultiViewPlayerView: View {
                 }
             }
         }
+        .onAppear {
+            if appState.multiViewChannels[0] == nil {
+                appState.multiViewChannels[0] = appState.activeChannel
+            }
+            if appState.multiViewChannels[1] == nil {
+                appState.multiViewChannels[1] = appState.secondaryChannel
+            }
+            if appState.multiViewChannels[2] != nil || appState.multiViewChannels[3] != nil {
+                isQuadMode = true
+            }
+        }
         .sheet(isPresented: Binding(get: { pickerSlot != nil }, set: { if !$0 { pickerSlot = nil } })) {
             NavigationStack {
-                List(Array(appState.filteredChannels.filter {
-                    searchText.isEmpty ||
-                    $0.name.localizedCaseInsensitiveContains(searchText) ||
-                    $0.group.localizedCaseInsensitiveContains(searchText)
-                }.prefix(80))) { channel in
+                List(searchText.isEmpty ? Array(appState.filteredChannels.prefix(80)) : searchResults) { channel in
                     Button {
-                        if pickerSlot == 1 {
-                            appState.activeChannel = channel
-                            reload1 = UUID()
-                        } else {
-                            appState.secondaryChannel = channel
-                            reload2 = UUID()
+                        if let slot = pickerSlot, slot >= 0, slot < 4 {
+                            appState.multiViewChannels[slot] = channel
+                            if slot == 0 { appState.activeChannel = channel }
+                            if slot == 1 { appState.secondaryChannel = channel }
+                            reloadTokens[slot] = UUID()
                         }
                         pickerSlot = nil
                     } label: {
                         VStack(alignment: .leading) {
-                            Text(channel.displayName(clean: appState.cleanChannelNames))
+                            Text(appState.displayName(for: channel))
                                 .foregroundStyle(.white)
                             Text(channel.group)
                                 .font(.caption)
@@ -849,7 +1126,11 @@ struct MultiViewPlayerView: View {
                     }
                 }
                 .searchable(text: $searchText, prompt: "Search channels...")
-                .navigationTitle("Pick Screen \(pickerSlot ?? 1) Channel")
+                .task(id: searchText) {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    searchResults = await appState.searchChannelsAsync(query: searchText, limit: 80)
+                }
+                .navigationTitle("Pick Screen \((pickerSlot ?? 0) + 1) Channel")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Cancel") { pickerSlot = nil }
@@ -860,7 +1141,8 @@ struct MultiViewPlayerView: View {
     }
 
     @ViewBuilder
-    private func slotView(slot: Int, channel: Channel?, reload: UUID) -> some View {
+    private func slotView(slot: Int) -> some View {
+        let channel = appState.multiViewChannels[slot]
         let isFocused = focusedSlot == slot
         ZStack(alignment: .topLeading) {
             Color.black
@@ -871,16 +1153,16 @@ struct MultiViewPlayerView: View {
                     engine: appState.resolvedEngine(for: channel),
                     aspectMode: appState.defaultAspectMode,
                     isMuted: !isFocused,
-                    reloadToken: reload,
+                    reloadToken: reloadTokens[slot],
                     showsNativeControls: false
                 )
             } else {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     Image(systemName: "plus.tv")
-                        .font(.largeTitle)
+                        .font(isQuadMode ? .title2 : .largeTitle)
                         .foregroundStyle(FjordTheme.electricBlue)
-                    Text("Tap to Pick Channel \(slot)")
-                        .font(.subheadline.bold())
+                    Text("Pick Screen \(slot + 1)")
+                        .font(.caption.bold())
                         .foregroundStyle(.white)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -888,18 +1170,18 @@ struct MultiViewPlayerView: View {
                 .onTapGesture { pickerSlot = slot }
             }
 
-            HStack {
-                HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                HStack(spacing: 4) {
                     Image(systemName: isFocused ? "speaker.wave.2.fill" : "speaker.slash.fill")
                         .font(.caption2)
                         .foregroundStyle(isFocused ? FjordTheme.iceCyan : Color.secondary)
-                    Text(channel?.displayName(clean: appState.cleanChannelNames) ?? "Screen \(slot)")
-                        .font(.caption.bold())
+                    Text(channel.map { appState.displayName(for: $0) } ?? "Screen \(slot + 1)")
+                        .font(.caption2.bold())
                         .foregroundStyle(.white)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .background(.ultraThinMaterial, in: Capsule())
 
                 Spacer()
@@ -907,20 +1189,20 @@ struct MultiViewPlayerView: View {
                 Button {
                     pickerSlot = slot
                 } label: {
-                    Text("Change")
+                    Text("Pick")
                         .font(.caption2.bold())
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                         .background(FjordTheme.electricBlue.opacity(0.85), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
-            .padding(8)
+            .padding(6)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(isFocused ? FjordTheme.electricBlue : FjordTheme.border, lineWidth: isFocused ? 2 : 1)
         )
         .onTapGesture {

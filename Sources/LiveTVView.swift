@@ -8,20 +8,26 @@ struct LiveTVView: View {
     @State private var showCategoryDrawer: Bool = false
     @State private var inlineEngine: PlayerEngine = .avplayer
     @State private var inlineReloadToken = UUID()
+    @State private var inlinePiPTrigger: UUID? = nil
+    @State private var pendingInlinePiP: Bool = false
     @State private var inlineMuted = false
+    @State private var visibleLimit: Int = 150
 
-    private var filteredChannels: [Channel] {
+    private var groupChannels: [Channel] {
         let source = appState.filteredChannels
         if selectedGroup == "All" {
             return source
         } else if selectedGroup == "Favorites" {
-            return source.filter { appState.favoriteChannelIDs.contains($0.id) }
+            return appState.favoriteChannels
         } else {
             return source.filter { $0.group == selectedGroup }
         }
     }
 
     var body: some View {
+        let allInGroup = groupChannels
+        let displayedSlice = Array(allInGroup.prefix(visibleLimit))
+
         ZStack(alignment: .leading) {
             FjordTheme.backgroundGradient.ignoresSafeArea()
 
@@ -49,14 +55,14 @@ struct LiveTVView: View {
 
                     Spacer()
 
-                    Text("\(filteredChannels.count) ch")
+                    Text("\(allInGroup.count) ch")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
 
                     Button {
                         appState.isMultiViewPresented = true
                     } label: {
-                        Image(systemName: "rectangle.split.2x1.fill")
+                        Image(systemName: "rectangle.split.2x2.fill")
                             .foregroundStyle(FjordTheme.iceCyan)
                             .frame(width: 34, height: 34)
                             .background(FjordTheme.cardElevated, in: Circle())
@@ -66,7 +72,7 @@ struct LiveTVView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 10)
 
-                // Fjord Inline Pinned Video Player at the Top
+                // Fjord Inline Pinned Video Player at the Top (with Portrait PiP button)
                 if let active = appState.activeChannel, !appState.isPlayerExpanded && !appState.isMultiViewPresented {
                     ZStack(alignment: .bottomLeading) {
                         DualEnginePlayerSurface(
@@ -75,14 +81,21 @@ struct LiveTVView: View {
                             aspectMode: appState.defaultAspectMode,
                             isMuted: inlineMuted,
                             reloadToken: inlineReloadToken,
-                            showsNativeControls: false
+                            pipToggleTrigger: inlinePiPTrigger,
+                            showsNativeControls: false,
+                            onStatusChange: { msg in
+                                if pendingInlinePiP && msg == nil && inlineEngine == .avplayer {
+                                    pendingInlinePiP = false
+                                    inlinePiPTrigger = UUID()
+                                }
+                            }
                         )
                         .frame(maxWidth: .infinity)
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .background(Color.black)
 
                         HStack(spacing: 8) {
-                            Text(active.displayName(clean: appState.cleanChannelNames))
+                            Text(appState.displayName(for: active))
                                 .font(.caption.bold())
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
@@ -92,6 +105,24 @@ struct LiveTVView: View {
                             } label: {
                                 Image(systemName: inlineMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                     .font(.caption)
+                                    .foregroundStyle(.white)
+                                    .padding(7)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+
+                            // Portrait PiP trigger right from inline Live TV
+                            Button {
+                                if inlineEngine == .vlc {
+                                    inlineEngine = .avplayer
+                                    pendingInlinePiP = true
+                                    inlineReloadToken = UUID()
+                                } else {
+                                    inlinePiPTrigger = UUID()
+                                }
+                            } label: {
+                                Image(systemName: "pip.enter")
+                                    .font(.caption.bold())
                                     .foregroundStyle(.white)
                                     .padding(7)
                                     .background(.ultraThinMaterial, in: Circle())
@@ -136,6 +167,9 @@ struct LiveTVView: View {
                     .padding(.bottom, 8)
                     .onAppear {
                         inlineEngine = appState.resolvedEngine(for: active)
+                        PiPRetainer.shared.onRestorePlayerUI = {
+                            appState.isPlayerExpanded = true
+                        }
                     }
                     .onChange(of: active.id) { _, _ in
                         inlineEngine = appState.resolvedEngine(for: active)
@@ -143,7 +177,7 @@ struct LiveTVView: View {
                     }
                 }
 
-                // Channel List
+                // Channel List (Paged for buttery scrolling on 10k-30k+ channel playlists)
                 if appState.filteredChannels.isEmpty {
                     Spacer()
                     ContentUnavailableView(
@@ -155,17 +189,17 @@ struct LiveTVView: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 8) {
-                            ForEach(filteredChannels) { channel in
+                            ForEach(displayedSlice) { channel in
                                 let isPlaying = appState.activeChannel?.id == channel.id
                                 ChannelRowCard(
                                     channel: channel,
-                                    cleanName: appState.cleanChannelNames,
+                                    displayName: appState.displayName(for: channel),
+                                    qualityBadges: appState.qualityBadges(for: channel),
                                     isPlaying: isPlaying,
                                     isFavorite: appState.favoriteChannelIDs.contains(channel.id),
                                     onToggleFavorite: { appState.toggleFavorite(channel) }
                                 )
                                 .onTapGesture {
-                                    // Tap tunes inline immediately; tap active channel expands fullscreen
                                     if isPlaying {
                                         appState.isPlayerExpanded = true
                                     } else {
@@ -181,7 +215,7 @@ struct LiveTVView: View {
                                     Button {
                                         appState.openInMultiView(secondary: channel)
                                     } label: {
-                                        Label("Add to 2-Screen Multi-View", systemImage: "rectangle.split.2x1")
+                                        Label("Add to Multi-View", systemImage: "rectangle.split.2x2")
                                     }
                                     Button {
                                         appState.toggleFavorite(channel)
@@ -199,6 +233,23 @@ struct LiveTVView: View {
                                             Label("Open in \(ext.rawValue)", systemImage: "arrow.up.right.square")
                                         }
                                     }
+                                }
+                            }
+
+                            if displayedSlice.count < allInGroup.count {
+                                Button {
+                                    visibleLimit += 150
+                                } label: {
+                                    Text("Load More (\(allInGroup.count - displayedSlice.count) remaining)")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(FjordTheme.iceCyan)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .fjordCard(cornerRadius: 12)
+                                }
+                                .buttonStyle(.plain)
+                                .onAppear {
+                                    visibleLimit += 150
                                 }
                             }
                         }
@@ -224,12 +275,16 @@ struct LiveTVView: View {
                 .transition(.move(edge: .leading))
             }
         }
+        .onChange(of: selectedGroup) { _, _ in
+            visibleLimit = 150
+        }
     }
 }
 
 struct ChannelRowCard: View {
     let channel: Channel
-    let cleanName: Bool
+    let displayName: String
+    let qualityBadges: [String]
     let isPlaying: Bool
     let isFavorite: Bool
     let onToggleFavorite: () -> Void
@@ -247,7 +302,7 @@ struct ChannelRowCard: View {
             .background(FjordTheme.cardElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(channel.displayName(clean: cleanName))
+                Text(displayName)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -258,7 +313,7 @@ struct ChannelRowCard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
-                    ForEach(channel.qualityBadges, id: \.self) { badge in
+                    ForEach(qualityBadges, id: \.self) { badge in
                         Text(badge)
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(FjordTheme.iceCyan)

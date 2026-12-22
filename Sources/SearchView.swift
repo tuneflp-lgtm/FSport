@@ -3,23 +3,17 @@ import SwiftUI
 struct SearchView: View {
     @EnvironmentObject var appState: AppState
     @State private var query: String = ""
+    @State private var matchingChannels: [Channel] = []
     @State private var selectedEvent: SportEvent?
 
     private var matchingEvents: [SportEvent] {
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return [] }
-        return appState.sportEvents.filter {
-            $0.homeTeam.localizedCaseInsensitiveContains(query) ||
-            $0.awayTeam.localizedCaseInsensitiveContains(query) ||
-            $0.league.displayName.localizedCaseInsensitiveContains(query)
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return [] }
+        return appState.allKnownEvents.filter {
+            $0.homeTeam.localizedCaseInsensitiveContains(q) ||
+            $0.awayTeam.localizedCaseInsensitiveContains(q) ||
+            $0.league.displayName.localizedCaseInsensitiveContains(q)
         }
-    }
-
-    private var matchingChannels: [Channel] {
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return [] }
-        return Array(appState.filteredChannels.filter {
-            $0.name.localizedCaseInsensitiveContains(query) ||
-            $0.group.localizedCaseInsensitiveContains(query)
-        }.prefix(60))
     }
 
     var body: some View {
@@ -39,7 +33,7 @@ struct SearchView: View {
                 if query.trimmingCharacters(in: .whitespaces).isEmpty {
                     Spacer()
                     ContentUnavailableView(
-                        "Search Channels & Fixtures",
+                        "Search Channels & All Leagues",
                         systemImage: "magnifyingglass",
                         description: Text("Type a team, league, or channel name in the thumb bar below.")
                     )
@@ -62,16 +56,11 @@ struct SearchView: View {
                                 ForEach(matchingEvents) { event in
                                     CompactMatchCard(
                                         event: event,
-                                        matchedChannels: ChannelMatcher.matchChannels(
-                                            for: event,
-                                            from: appState.filteredChannels,
-                                            manualOverrideID: appState.manualChannelOverrides[event.id],
-                                            preferredRegions: appState.selectedRegions,
-                                            prioritizeQuality: appState.qualityPriorityEnabled
-                                        ),
+                                        matchedChannels: appState.matchedChannels(for: event),
                                         hideScores: appState.hideScores,
                                         isPinned: appState.isEventPinned(event),
                                         hasAlert: appState.scheduledAlertEventIDs.contains(event.id),
+                                        showLeagueBadge: true,
                                         onToggleAlert: { Task { await appState.toggleKickoffAlert(for: event) } }
                                     )
                                     .onTapGesture { selectedEvent = event }
@@ -85,7 +74,8 @@ struct SearchView: View {
                                 ForEach(matchingChannels) { channel in
                                     ChannelRowCard(
                                         channel: channel,
-                                        cleanName: appState.cleanChannelNames,
+                                        displayName: appState.displayName(for: channel),
+                                        qualityBadges: appState.qualityBadges(for: channel),
                                         isPlaying: appState.activeChannel?.id == channel.id,
                                         isFavorite: appState.favoriteChannelIDs.contains(channel.id),
                                         onToggleFavorite: { appState.toggleFavorite(channel) }
@@ -111,6 +101,7 @@ struct SearchView: View {
                 if !query.isEmpty {
                     Button {
                         query = ""
+                        matchingChannels = []
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -124,6 +115,11 @@ struct SearchView: View {
             .overlay(Capsule().stroke(FjordTheme.electricBlue.opacity(0.65), lineWidth: 1.2))
             .padding(.horizontal)
             .padding(.bottom, 86)
+        }
+        .task(id: query) {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            matchingChannels = await appState.searchChannelsAsync(query: query, limit: 60)
         }
         .sheet(item: $selectedEvent) { event in
             EventChannelsSheet(event: event)

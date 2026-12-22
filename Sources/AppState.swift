@@ -10,29 +10,69 @@ final class AppState: ObservableObject {
     @Published var playlists: [PlaylistConfig] = [] {
         didSet { saveCodable(playlists, key: "playlists") }
     }
-    @Published var channels: [Channel] = []
+    @Published var channels: [Channel] = [] {
+        didSet { scheduleReindexChannels() }
+    }
     @Published var favoriteChannelIDs: Set<String> = [] {
-        didSet { UserDefaults.standard.set(Array(favoriteChannelIDs), forKey: "favoriteChannelIDs") }
+        didSet {
+            UserDefaults.standard.set(Array(favoriteChannelIDs), forKey: "favoriteChannelIDs")
+            rebuildQuickLists()
+        }
     }
     @Published var recentChannelIDs: [String] = [] {
-        didSet { UserDefaults.standard.set(recentChannelIDs, forKey: "recentChannelIDs") }
+        didSet {
+            UserDefaults.standard.set(recentChannelIDs, forKey: "recentChannelIDs")
+            rebuildQuickLists()
+        }
     }
     @Published var pinnedCategories: Set<String> = [] {
-        didSet { UserDefaults.standard.set(Array(pinnedCategories), forKey: "pinnedCategories") }
+        didSet {
+            UserDefaults.standard.set(Array(pinnedCategories), forKey: "pinnedCategories")
+            scheduleFilterAndMatch()
+        }
     }
     @Published var hiddenCategories: Set<String> = [] {
-        didSet { UserDefaults.standard.set(Array(hiddenCategories), forKey: "hiddenCategories") }
+        didSet {
+            UserDefaults.standard.set(Array(hiddenCategories), forKey: "hiddenCategories")
+            scheduleFilterAndMatch()
+        }
     }
     @Published var categorySortMode: CategorySortMode = .pinnedFirst {
-        didSet { UserDefaults.standard.set(categorySortMode.rawValue, forKey: "categorySortMode") }
+        didSet {
+            UserDefaults.standard.set(categorySortMode.rawValue, forKey: "categorySortMode")
+            scheduleFilterAndMatch()
+        }
     }
+
+    // MARK: - Precomputed Fast Projections (Computed Off-Main-Thread — Zero UI Lag)
+    @Published private(set) var filteredChannels: [Channel] = []
+    @Published private(set) var favoriteChannels: [Channel] = []
+    @Published private(set) var recentChannels: [Channel] = []
+    @Published private(set) var visibleCategories: [(name: String, count: Int, isPinned: Bool)] = []
+    @Published private(set) var leagueNetworks: [Channel] = []
+    @Published private(set) var matchedChannelsByEventID: [String: [Channel]] = [:]
+    @Published private(set) var cleanNameCache: [String: String] = [:]
+    @Published private(set) var qualityBadgesCache: [String: [String]] = [:]
+
+    private var indexedAllChannels: [IndexedChannel] = []
+    private var indexedFilteredChannels: [IndexedChannel] = []
+    private var channelsByID: [String: Channel] = [:]
+    private var reindexTask: Task<Void, Never>?
+    private var filterTask: Task<Void, Never>?
+    private var matchTask: Task<Void, Never>?
 
     // MARK: - Language & Country Filtering
     @Published var selectedRegions: Set<RegionFilter> = [] {
-        didSet { saveCodable(Array(selectedRegions), key: "selectedRegions") }
+        didSet {
+            saveCodable(Array(selectedRegions), key: "selectedRegions")
+            scheduleFilterAndMatch()
+        }
     }
     @Published var keepUnlabeledAndSports: Bool = true {
-        didSet { UserDefaults.standard.set(keepUnlabeledAndSports, forKey: "keepUnlabeledAndSports") }
+        didSet {
+            UserDefaults.standard.set(keepUnlabeledAndSports, forKey: "keepUnlabeledAndSports")
+            scheduleFilterAndMatch()
+        }
     }
     @Published var cleanChannelNames: Bool = true {
         didSet { UserDefaults.standard.set(cleanChannelNames, forKey: "cleanChannelNames") }
@@ -94,13 +134,19 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(Array(pinnedTeams), forKey: "pinnedTeams") }
     }
     @Published var manualChannelOverrides: [String: String] = [:] {
-        didSet { UserDefaults.standard.set(manualChannelOverrides, forKey: "manualChannelOverrides") }
+        didSet {
+            UserDefaults.standard.set(manualChannelOverrides, forKey: "manualChannelOverrides")
+            scheduleEventMatching()
+        }
     }
     @Published var hideScores: Bool = false {
         didSet { UserDefaults.standard.set(hideScores, forKey: "hideScores") }
     }
     @Published var qualityPriorityEnabled: Bool = true {
-        didSet { UserDefaults.standard.set(qualityPriorityEnabled, forKey: "qualityPriorityEnabled") }
+        didSet {
+            UserDefaults.standard.set(qualityPriorityEnabled, forKey: "qualityPriorityEnabled")
+            scheduleFilterAndMatch()
+        }
     }
     @Published var scoreRefreshInterval: ScoreRefreshInterval = .seconds60 {
         didSet { UserDefaults.standard.set(scoreRefreshInterval.rawValue, forKey: "scoreRefreshInterval") }
@@ -120,18 +166,32 @@ final class AppState: ObservableObject {
 
     @Published var selectedLeague: SportLeague = .premierLeague
     @Published var selectedDayOffset: Int = 0
-    @Published var sportEvents: [SportEvent] = []
+    @Published var sportEvents: [SportEvent] = [] {
+        didSet { scheduleEventMatching() }
+    }
+    @Published var allFavoriteEvents: [SportEvent] = [] {
+        didSet { scheduleEventMatching() }
+    }
     @Published var standingsGroups: [StandingGroup] = []
     @Published var isLoadingChannels: Bool = false
     @Published var isLoadingSports: Bool = false
+    @Published var isLoadingMySports: Bool = false
     @Published var isLoadingStandings: Bool = false
     @Published var lastError: String?
 
-    // MARK: - Active Playback & Navigation
+    // MARK: - Active Playback, Backup Feeds & 4-Screen Quad Multi-View
     @Published var activeChannel: Channel? {
-        didSet { applyIdleTimer() }
+        didSet {
+            multiViewChannels[0] = activeChannel
+            applyIdleTimer()
+        }
     }
-    @Published var secondaryChannel: Channel?
+    @Published var secondaryChannel: Channel? {
+        didSet { multiViewChannels[1] = secondaryChannel }
+    }
+    @Published var multiViewChannels: [Channel?] = [nil, nil, nil, nil]
+    @Published var activeEvent: SportEvent?
+    @Published var activeEventFeeds: [Channel] = []
     @Published var isPlayerExpanded: Bool = false
     @Published var isMultiViewPresented: Bool = false
     @Published var vpnBlockedAlertVisible: Bool = false
@@ -140,56 +200,214 @@ final class AppState: ObservableObject {
 
     init() {
         loadPersistedState()
-        channels = PlaylistService.shared.loadCachedChannels()
-        Task { await autoRefreshIfNeeded() }
-    }
-
-    // MARK: - Filtered Channels & Categories
-
-    var filteredChannels: [Channel] {
-        channels.filter { channel in
-            if hiddenCategories.contains(channel.group) { return false }
-            guard !selectedRegions.isEmpty else { return true }
-            let detected = ChannelNameCleaner.detectedRegions(name: channel.name, group: channel.group)
-            if !detected.isDisjoint(with: selectedRegions) {
-                return true
+        Task {
+            let cached = await PlaylistService.shared.loadCachedChannels()
+            if !cached.isEmpty {
+                self.channels = cached
             }
-            if detected.isEmpty && keepUnlabeledAndSports {
-                return true
-            }
-            if keepUnlabeledAndSports && ChannelNameCleaner.isSportsOrEventGroup(channel.group, name: channel.name) {
-                return true
-            }
-            return false
+            await autoRefreshIfNeeded()
         }
     }
 
-    var favoriteChannels: [Channel] {
-        filteredChannels.filter { favoriteChannelIDs.contains($0.id) }
+    // MARK: - Fast Display Helpers (O(1) Lookup)
+
+    func displayName(for channel: Channel) -> String {
+        guard cleanChannelNames else { return channel.name }
+        return cleanNameCache[channel.id] ?? channel.name
     }
 
-    var recentChannels: [Channel] {
-        let lookup = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
-        return recentChannelIDs.compactMap { lookup[$0] }
+    func qualityBadges(for channel: Channel) -> [String] {
+        qualityBadgesCache[channel.id] ?? []
     }
 
-    var visibleCategories: [(name: String, count: Int, isPinned: Bool)] {
-        let counts = Dictionary(grouping: filteredChannels, by: { $0.group }).mapValues { $0.count }
-        let items = counts.map { (name: $0.key, count: $0.value, isPinned: pinnedCategories.contains($0.key)) }
-        switch categorySortMode {
-        case .pinnedFirst:
-            return items.sorted { a, b in
-                if a.isPinned != b.isPinned { return a.isPinned }
-                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-            }
-        case .alphabetical:
-            return items.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        case .channelCount:
-            return items.sorted { a, b in
-                if a.count != b.count { return a.count > b.count }
-                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+    func matchedChannels(for event: SportEvent) -> [Channel] {
+        matchedChannelsByEventID[event.id] ?? []
+    }
+
+    var allKnownEvents: [SportEvent] {
+        var seen = Set<String>()
+        var combined: [SportEvent] = []
+        for ev in allFavoriteEvents + sportEvents {
+            if seen.insert(ev.id).inserted {
+                combined.append(ev)
             }
         }
+        return combined
+    }
+
+    // MARK: - Background Channel Indexing, Filtering & Event Matching
+
+    private func scheduleReindexChannels() {
+        reindexTask?.cancel()
+        let rawChannels = channels
+        reindexTask = Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [String: Channel], [String: String], [String: [String]]) in
+                var indexed: [IndexedChannel] = []
+                indexed.reserveCapacity(rawChannels.count)
+                var byID: [String: Channel] = [:]
+                byID.reserveCapacity(rawChannels.count)
+                var cleanMap: [String: String] = [:]
+                cleanMap.reserveCapacity(rawChannels.count)
+                var badgeMap: [String: [String]] = [:]
+                badgeMap.reserveCapacity(rawChannels.count)
+
+                for ch in rawChannels {
+                    if byID[ch.id] != nil { continue }
+                    byID[ch.id] = ch
+                    let clean = ChannelNameCleaner.cleanedName(ch.name)
+                    let badges = ChannelNameCleaner.qualityBadges(for: ch.name)
+                    let qScore = ChannelNameCleaner.qualityScore(for: ch.name)
+                    let regions = ChannelNameCleaner.detectedRegions(name: ch.name, group: ch.group)
+                    let isSports = ChannelNameCleaner.isSportsOrEventGroup(ch.group, name: ch.name)
+                    let hay = "\(ch.name) \(ch.group) \(ch.nowPlaying ?? "")".lowercased()
+
+                    cleanMap[ch.id] = clean
+                    if !badges.isEmpty { badgeMap[ch.id] = badges }
+
+                    indexed.append(
+                        IndexedChannel(
+                            channel: ch,
+                            cleanName: clean,
+                            qualityBadges: badges,
+                            qualityScore: qScore,
+                            regions: regions,
+                            isSportsOrEvent: isSports,
+                            haystackLower: hay
+                        )
+                    )
+                }
+                return (indexed, byID, cleanMap, badgeMap)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            self.indexedAllChannels = result.0
+            self.channelsByID = result.1
+            self.cleanNameCache = result.2
+            self.qualityBadgesCache = result.3
+            self.scheduleFilterAndMatch()
+        }
+    }
+
+    private func scheduleFilterAndMatch() {
+        filterTask?.cancel()
+        let allIndexed = indexedAllChannels
+        let hidden = hiddenCategories
+        let pinned = pinnedCategories
+        let regions = selectedRegions
+        let keepUnlabeled = keepUnlabeledAndSports
+        let sortMode = categorySortMode
+        let prioritizeQ = qualityPriorityEnabled
+
+        filterTask = Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [Channel], [(name: String, count: Int, isPinned: Bool)], [Channel]) in
+                var filteredIdx: [IndexedChannel] = []
+                filteredIdx.reserveCapacity(allIndexed.count)
+                var counts: [String: Int] = [:]
+
+                for item in allIndexed {
+                    let group = item.channel.group
+                    if hidden.contains(group) { continue }
+                    if !regions.isEmpty {
+                        let matchesRegion = !item.regions.isDisjoint(with: regions)
+                        let allowUnlabeled = keepUnlabeled && (item.regions.isEmpty || item.isSportsOrEvent)
+                        if !matchesRegion && !allowUnlabeled { continue }
+                    }
+                    filteredIdx.append(item)
+                    counts[group, default: 0] += 1
+                }
+
+                let rawFiltered = filteredIdx.map { $0.channel }
+                let cats = counts.map { (name: $0.key, count: $0.value, isPinned: pinned.contains($0.key)) }
+                let sortedCats: [(name: String, count: Int, isPinned: Bool)]
+                switch sortMode {
+                case .pinnedFirst:
+                    sortedCats = cats.sorted { a, b in
+                        if a.isPinned != b.isPinned { return a.isPinned }
+                        return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+                    }
+                case .alphabetical:
+                    sortedCats = cats.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                case .channelCount:
+                    sortedCats = cats.sorted { a, b in
+                        if a.count != b.count { return a.count > b.count }
+                        return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+                    }
+                }
+
+                let networks = ChannelMatcher.detectLeagueNetworks(from: filteredIdx, prioritizeQuality: prioritizeQ)
+                return (filteredIdx, rawFiltered, sortedCats, networks)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            self.indexedFilteredChannels = result.0
+            self.filteredChannels = result.1
+            self.visibleCategories = result.2
+            self.leagueNetworks = result.3
+            self.rebuildQuickLists()
+            self.scheduleEventMatching()
+        }
+    }
+
+    private func rebuildQuickLists() {
+        let favs = favoriteChannelIDs
+        favoriteChannels = filteredChannels.filter { favs.contains($0.id) }
+        // Safe lookup via channelsByID — NEVER crashes on duplicate channel IDs
+        recentChannels = recentChannelIDs.compactMap { channelsByID[$0] }
+    }
+
+    private func scheduleEventMatching() {
+        matchTask?.cancel()
+        let events = allKnownEvents
+        let indexed = indexedFilteredChannels
+        let overrides = manualChannelOverrides
+        let regions = selectedRegions
+        let prioritizeQ = qualityPriorityEnabled
+
+        guard !events.isEmpty, !indexed.isEmpty else {
+            matchedChannelsByEventID = [:]
+            return
+        }
+
+        matchTask = Task {
+            let map = await Task.detached(priority: .userInitiated) { () -> [String: [Channel]] in
+                var out: [String: [Channel]] = [:]
+                out.reserveCapacity(events.count)
+                for ev in events {
+                    if Task.isCancelled { return [:] }
+                    out[ev.id] = ChannelMatcher.matchChannels(
+                        for: ev,
+                        from: indexed,
+                        manualOverrideID: overrides[ev.id],
+                        preferredRegions: regions,
+                        prioritizeQuality: prioritizeQ
+                    )
+                }
+                return out
+            }.value
+
+            guard !Task.isCancelled else { return }
+            self.matchedChannelsByEventID = map
+            if let currentEvent = self.activeEvent, let updated = map[currentEvent.id] {
+                self.activeEventFeeds = updated
+            }
+        }
+    }
+
+    func searchChannelsAsync(query: String, limit: Int = 60) async -> [Channel] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return [] }
+        let indexed = indexedFilteredChannels
+        return await Task.detached(priority: .userInitiated) {
+            var hits: [Channel] = []
+            hits.reserveCapacity(min(limit, 60))
+            for item in indexed {
+                if item.haystackLower.contains(trimmed) {
+                    hits.append(item.channel)
+                    if hits.count >= limit { break }
+                }
+            }
+            return hits
+        }.value
     }
 
     var channelGroups: [String] {
@@ -225,13 +443,24 @@ final class AppState: ObservableObject {
         }
     }
 
-    func play(_ channel: Channel, expand: Bool = true) {
+    func play(_ channel: Channel, expand: Bool = true, forEvent event: SportEvent? = nil) {
         VPNMonitor.shared.refresh()
         if vpnKillSwitchEnabled && !VPNMonitor.shared.isConnected {
             vpnBlockedAlertVisible = true
             return
         }
         activeChannel = channel
+        if let event {
+            activeEvent = event
+            var feeds = matchedChannels(for: event)
+            if !feeds.contains(where: { $0.id == channel.id }) {
+                feeds.insert(channel, at: 0)
+            }
+            activeEventFeeds = feeds
+        } else {
+            activeEvent = nil
+            activeEventFeeds = []
+        }
         recordRecent(channel)
         isPlayerExpanded = expand
     }
@@ -244,8 +473,12 @@ final class AppState: ObservableObject {
         }
         if activeChannel == nil {
             activeChannel = channel
-        } else {
+        } else if secondaryChannel == nil {
             secondaryChannel = channel
+        } else if multiViewChannels[2] == nil {
+            multiViewChannels[2] = channel
+        } else {
+            multiViewChannels[3] = channel
         }
         recordRecent(channel)
         isMultiViewPresented = true
@@ -368,9 +601,10 @@ final class AppState: ObservableObject {
                 lastError = "Failed to load \(config.name): \(error.localizedDescription)"
             }
         }
-        channels = loaded
+        let deduped = PlaylistService.deduplicate(loaded)
+        channels = deduped
         lastPlaylistRefreshDate = Date()
-        PlaylistService.shared.saveCachedChannels(loaded)
+        PlaylistService.shared.saveCachedChannels(deduped)
         isLoadingChannels = false
     }
 
@@ -392,17 +626,33 @@ final class AppState: ObservableObject {
         isLoadingSports = true
         do {
             let events = try await SportsService.shared.fetchEvents(for: target, date: targetDate(for: offset))
-            sportEvents = events.sorted { a, b in
-                let aPinned = isEventPinned(a)
-                let bPinned = isEventPinned(b)
-                if aPinned != bPinned { return aPinned }
-                if a.isLive != b.isLive { return a.isLive }
-                return a.startTime < b.startTime
-            }
+            sportEvents = sortEvents(events)
         } catch {
             lastError = "Sports refresh failed: \(error.localizedDescription)"
         }
         isLoadingSports = false
+    }
+
+    func refreshMySportsAcrossLeagues(dayOffset: Int? = nil) async {
+        let offset = dayOffset ?? selectedDayOffset
+        selectedDayOffset = offset
+        let targetLeagues = favoriteLeagues.isEmpty
+            ? [SportLeague.premierLeague, .championsLeague, .nwsl, .nfl, .nba]
+            : favoriteLeagues
+        isLoadingMySports = true
+        let events = await SportsService.shared.fetchEventsAcrossLeagues(targetLeagues, date: targetDate(for: offset))
+        allFavoriteEvents = sortEvents(events)
+        isLoadingMySports = false
+    }
+
+    private func sortEvents(_ events: [SportEvent]) -> [SportEvent] {
+        events.sorted { a, b in
+            let aPinned = isEventPinned(a)
+            let bPinned = isEventPinned(b)
+            if aPinned != bPinned { return aPinned }
+            if a.isLive != b.isLive { return a.isLive }
+            return a.startTime < b.startTime
+        }
     }
 
     func refreshStandings(for league: SportLeague? = nil) async {
@@ -445,6 +695,7 @@ final class AppState: ObservableObject {
             await MainActor.run {
                 self.activeChannel = nil
                 self.secondaryChannel = nil
+                self.multiViewChannels = [nil, nil, nil, nil]
                 self.isPlayerExpanded = false
                 self.isMultiViewPresented = false
                 self.sleepTimer = .off

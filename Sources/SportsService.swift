@@ -49,6 +49,22 @@ final class SportsService {
         }
     }
 
+    func fetchEventsAcrossLeagues(_ leagues: [SportLeague], date: Date = Date()) async -> [SportEvent] {
+        var combined: [SportEvent] = []
+        await withTaskGroup(of: [SportEvent].self) { group in
+            for league in leagues {
+                group.addTask {
+                    (try? await self.fetchEvents(for: league, date: date)) ?? []
+                }
+            }
+            for await batch in group {
+                combined.append(contentsOf: batch)
+            }
+        }
+        var seen = Set<String>()
+        return combined.filter { seen.insert($0.id).inserted }
+    }
+
     func fetchStandings(for league: SportLeague) async throws -> [StandingGroup] {
         let urlString = "https://site.api.espn.com/apis/v2/sports/\(league.sportPath)/\(league.rawValue)/standings"
         guard let url = URL(string: urlString) else { throw URLError(.badURL) }
@@ -61,6 +77,140 @@ final class SportsService {
         var groups: [StandingGroup] = []
         collectStandingGroups(from: root, defaultName: league.displayName, into: &groups)
         return groups
+    }
+
+    // MARK: - Match Center Summary (Stats, Key Events / Timeline, Lineups)
+
+    func fetchMatchSummary(for event: SportEvent) async throws -> MatchSummary {
+        let urlString = "https://site.api.espn.com/apis/site/v2/sports/\(event.league.sportPath)/\(event.league.rawValue)/summary?event=\(event.id)"
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
+
+        let (data, _) = try await URLSession.shared.data(from: url)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return MatchSummary(eventID: event.id, stats: [], keyEvents: [], lineups: [], venue: nil)
+        }
+
+        // Venue
+        var venueName: String?
+        if let gameInfo = root["gameInfo"] as? [String: Any],
+           let venue = gameInfo["venue"] as? [String: Any],
+           let fullName = venue["fullName"] as? String {
+            venueName = fullName
+        }
+
+        // 1. Boxscore Team Statistics
+        var statsRows: [MatchStatRow] = []
+        if let boxscore = root["boxscore"] as? [String: Any],
+           let teams = boxscore["teams"] as? [[String: Any]], teams.count >= 2 {
+            // Match away/home order against event team names if possible
+            var awayStats = (teams[0]["statistics"] as? [[String: Any]]) ?? []
+            var homeStats = (teams[1]["statistics"] as? [[String: Any]]) ?? []
+            if let t0 = teams[0]["team"] as? [String: Any],
+               let name0 = (t0["shortDisplayName"] as? String) ?? (t0["displayName"] as? String),
+               name0.localizedCaseInsensitiveContains(event.homeTeam) {
+                swap(&awayStats, &homeStats)
+            }
+            let homeLookup: [String: String] = Dictionary(
+                homeStats.compactMap { stat -> (String, String)? in
+                    guard let label = (stat["label"] as? String) ?? (stat["name"] as? String),
+                          let val = stat["displayValue"] as? String else { return nil }
+                    return (label, val)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for (idx, stat) in awayStats.enumerated() {
+                guard let label = (stat["label"] as? String) ?? (stat["name"] as? String),
+                      let awayVal = stat["displayValue"] as? String else { continue }
+                let homeVal = homeLookup[label] ?? "-"
+                statsRows.append(MatchStatRow(id: "stat-\(idx)-\(label)", label: label, awayValue: awayVal, homeValue: homeVal))
+            }
+        }
+
+        // 2. Key Events / Timeline (Soccer keyEvents or US Sports scoringPlays)
+        var timeline: [MatchKeyEvent] = []
+        if let keyEvents = root["keyEvents"] as? [[String: Any]] {
+            for (idx, item) in keyEvents.enumerated() {
+                let clock = ((item["clock"] as? [String: Any])?["displayValue"] as? String) ?? ""
+                let typeText = ((item["type"] as? [String: Any])?["text"] as? String) ?? "Event"
+                let text = (item["text"] as? String) ?? typeText
+                let teamName = ((item["team"] as? [String: Any])?["displayName"] as? String) ?? ""
+                let icon = Self.iconForEvent(typeText: typeText)
+                timeline.append(
+                    MatchKeyEvent(
+                        id: "ke-\(idx)-\(clock)",
+                        clock: clock.isEmpty ? "•" : clock,
+                        title: typeText,
+                        detail: text,
+                        teamName: teamName,
+                        iconName: icon
+                    )
+                )
+            }
+        } else if let scoringPlays = root["scoringPlays"] as? [[String: Any]] {
+            for (idx, item) in scoringPlays.enumerated() {
+                let clock = ((item["clock"] as? [String: Any])?["displayValue"] as? String) ?? ""
+                let period = ((item["period"] as? [String: Any])?["number"] as? Int).map { "P\($0)" } ?? ""
+                let title = ((item["type"] as? [String: Any])?["text"] as? String) ?? "Score"
+                let text = (item["text"] as? String) ?? ""
+                let teamName = ((item["team"] as? [String: Any])?["displayName"] as? String) ?? ""
+                timeline.append(
+                    MatchKeyEvent(
+                        id: "sp-\(idx)-\(clock)",
+                        clock: [period, clock].filter { !$0.isEmpty }.joined(separator: " "),
+                        title: title,
+                        detail: text,
+                        teamName: teamName,
+                        iconName: "flame.fill"
+                    )
+                )
+            }
+        }
+
+        // 3. Lineups / Rosters
+        var teamLineups: [TeamLineup] = []
+        if let rosters = root["rosters"] as? [[String: Any]] {
+            for (rIdx, rosterObj) in rosters.enumerated() {
+                let teamDict = rosterObj["team"] as? [String: Any]
+                let tName = (teamDict?["shortDisplayName"] as? String) ?? (teamDict?["displayName"] as? String) ?? "Team \(rIdx + 1)"
+                let formation = (rosterObj["formation"] as? String) ?? ""
+                let rawPlayers = (rosterObj["roster"] as? [[String: Any]]) ?? []
+                let players: [LineupPlayer] = rawPlayers.enumerated().compactMap { pIdx, pObj in
+                    let athlete = pObj["athlete"] as? [String: Any]
+                    let pName = (athlete?["displayName"] as? String) ?? (athlete?["shortName"] as? String)
+                    guard let pName, !pName.isEmpty else { return nil }
+                    let jersey = (pObj["jersey"] as? String) ?? (athlete?["jersey"] as? String) ?? ""
+                    let pos = ((pObj["position"] as? [String: Any])?["abbreviation"] as? String) ?? ""
+                    let starter = (pObj["starter"] as? Bool) ?? true
+                    return LineupPlayer(
+                        id: "p-\(rIdx)-\(pIdx)-\(pName)",
+                        name: pName,
+                        jersey: jersey,
+                        position: pos,
+                        isStarter: starter
+                    )
+                }
+                if !players.isEmpty {
+                    teamLineups.append(TeamLineup(id: "lu-\(rIdx)-\(tName)", teamName: tName, formation: formation, players: players))
+                }
+            }
+        }
+
+        return MatchSummary(
+            eventID: event.id,
+            stats: statsRows,
+            keyEvents: timeline,
+            lineups: teamLineups,
+            venue: venueName
+        )
+    }
+
+    private static func iconForEvent(typeText: String) -> String {
+        let lower = typeText.lowercased()
+        if lower.contains("goal") || lower.contains("penalty - scored") { return "soccerball" }
+        if lower.contains("yellow") { return "rectangle.portrait.fill" }
+        if lower.contains("red") { return "rectangle.portrait.fill" }
+        if lower.contains("sub") { return "arrow.left.arrow.right" }
+        return "clock.fill"
     }
 
     private func collectStandingGroups(from node: [String: Any], defaultName: String, into groups: inout [StandingGroup]) {

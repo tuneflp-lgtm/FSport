@@ -34,8 +34,8 @@ targets:
       path: Info-iOS.plist
       properties:
         CFBundleDisplayName: F Sport
-        CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "3.0"
+        CFBundleVersion: "3"
         LSRequiresIPhoneOS: true
         UILaunchScreen:
           UIColorName: ""

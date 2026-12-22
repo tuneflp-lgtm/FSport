@@ -588,3 +588,55 @@ struct StandingGroup: Identifiable, Hashable {
     let name: String
     let entries: [StandingEntry]
 }
+
+
+// MARK: - Match Center Models (Stats, Timeline & Lineups)
+
+struct MatchStatRow: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let awayValue: String
+    let homeValue: String
+}
+
+struct MatchKeyEvent: Identifiable, Hashable {
+    let id: String
+    let clock: String
+    let title: String
+    let detail: String
+    let teamName: String
+    let iconName: String
+}
+
+struct LineupPlayer: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let jersey: String
+    let position: String
+    let isStarter: Bool
+}
+
+struct TeamLineup: Identifiable, Hashable {
+    let id: String
+    let teamName: String
+    let formation: String
+    let players: [LineupPlayer]
+}
+
+struct MatchSummary: Hashable {
+    let eventID: String
+    let stats: [MatchStatRow]
+    let keyEvents: [MatchKeyEvent]
+    let lineups: [TeamLineup]
+    let venue: String?
+}
+
+struct IndexedChannel {
+    let channel: Channel
+    let cleanName: String
+    let qualityBadges: [String]
+    let qualityScore: Int
+    let regions: Set<RegionFilter>
+    let isSportsOrEvent: Bool
+    let haystackLower: String
+}

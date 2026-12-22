@@ -48,7 +48,7 @@ struct ContentView: View {
                         Image(systemName: "play.tv.fill")
                             .foregroundStyle(FjordTheme.iceCyan)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(channel.displayName(clean: appState.cleanChannelNames))
+                            Text(appState.displayName(for: channel))
                                 .font(.caption.bold())
                                 .foregroundStyle(.white)
                                 .lineLimit(1)

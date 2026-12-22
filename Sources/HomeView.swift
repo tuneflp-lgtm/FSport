@@ -6,7 +6,8 @@ struct HomeView: View {
     @State private var selectedEvent: SportEvent?
 
     private var liveOrUpcomingSports: [SportEvent] {
-        Array(appState.sportEvents.prefix(8))
+        let source = appState.allFavoriteEvents.isEmpty ? appState.sportEvents : appState.allFavoriteEvents
+        return Array(source.prefix(10))
     }
 
     var body: some View {
@@ -16,7 +17,7 @@ struct HomeView: View {
                     appState.isMultiViewPresented = true
                 }
 
-                // Live Sports Now Shelf
+                // Live Sports Now Shelf (Cross-League)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Label("Live & Featured Sports", systemImage: "sportscourt.fill")
@@ -24,7 +25,7 @@ struct HomeView: View {
                             .foregroundStyle(.white)
                         Spacer()
                         Button {
-                            Task { await appState.refreshSports() }
+                            Task { await appState.refreshMySportsAcrossLeagues() }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.caption.bold())
@@ -38,7 +39,7 @@ struct HomeView: View {
                                 .font(.title2)
                                 .foregroundStyle(FjordTheme.electricBlue)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("No \(appState.selectedLeague.displayName) fixtures today")
+                                Text("No fixtures loaded yet")
                                     .font(.subheadline.bold())
                                     .foregroundStyle(.white)
                                 Text("Open the Sports tab to browse leagues and upcoming days.")
@@ -55,16 +56,11 @@ struct HomeView: View {
                                 ForEach(liveOrUpcomingSports) { event in
                                     CompactMatchCard(
                                         event: event,
-                                        matchedChannels: ChannelMatcher.matchChannels(
-                                            for: event,
-                                            from: appState.filteredChannels,
-                                            manualOverrideID: appState.manualChannelOverrides[event.id],
-                                            preferredRegions: appState.selectedRegions,
-                                            prioritizeQuality: appState.qualityPriorityEnabled
-                                        ),
+                                        matchedChannels: appState.matchedChannels(for: event),
                                         hideScores: appState.hideScores,
                                         isPinned: appState.isEventPinned(event),
                                         hasAlert: appState.scheduledAlertEventIDs.contains(event.id),
+                                        showLeagueBadge: true,
                                         onToggleAlert: { Task { await appState.toggleKickoffAlert(for: event) } }
                                     )
                                     .frame(width: 285)
@@ -94,7 +90,7 @@ struct HomeView: View {
                                 ForEach(appState.favoriteChannels) { channel in
                                     PinnedChannelTile(
                                         channel: channel,
-                                        cleanNames: appState.cleanChannelNames,
+                                        displayName: appState.displayName(for: channel),
                                         isActive: appState.activeChannel?.id == channel.id
                                     )
                                     .onTapGesture { appState.play(channel) }
@@ -116,7 +112,7 @@ struct HomeView: View {
                                 ForEach(appState.recentChannels) { channel in
                                     PinnedChannelTile(
                                         channel: channel,
-                                        cleanNames: appState.cleanChannelNames,
+                                        displayName: appState.displayName(for: channel),
                                         isActive: appState.activeChannel?.id == channel.id
                                     )
                                     .onTapGesture { appState.play(channel) }
@@ -136,8 +132,8 @@ struct HomeView: View {
                 .environmentObject(appState)
         }
         .task {
-            if appState.sportEvents.isEmpty {
-                await appState.refreshSports()
+            if appState.allFavoriteEvents.isEmpty {
+                await appState.refreshMySportsAcrossLeagues()
             }
         }
     }
@@ -145,7 +141,7 @@ struct HomeView: View {
 
 struct PinnedChannelTile: View {
     let channel: Channel
-    let cleanNames: Bool
+    let displayName: String
     let isActive: Bool
 
     var body: some View {
@@ -169,7 +165,7 @@ struct PinnedChannelTile: View {
                 .frame(width: 88, height: 88)
             }
 
-            Text(channel.displayName(clean: cleanNames))
+            Text(displayName)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white)
                 .lineLimit(2)
