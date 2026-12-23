@@ -172,6 +172,8 @@ enum BufferPreset: Int, Codable, CaseIterable, Identifiable {
         case .balanced: return 10000
         case .antiFreeze: return 20000
         case .max: return 30000
+        case .deep45: return 45000
+        case .deep60: return 60000
         }
     }
 }
