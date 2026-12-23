@@ -253,18 +253,151 @@ extension Color {
     }
 }
 
-// MARK: - Fast Cached Remote Logo Loader (Zero Flicker on Official League, Team & Network Logos)
+// MARK: - Static Date Formatters (Zero Allocation on Scroll)
+
+enum NuvioDateFormatters {
+    static let clockShort: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "h:mma"
+        return df
+    }()
+
+    static let heroMeta: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "EEE h:mm a"
+        return df
+    }()
+
+    static let cardKickoff: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "EEE d MMM h:mm a"
+        return df
+    }()
+
+    static let dayPill: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "EEE d"
+        return df
+    }()
+}
+
+// MARK: - Fast Disk + Memory Cached Logo Loader with ImageIO Downsampling (Zero Flicker, Low RAM)
 
 final class RemoteImageCache {
     static let shared = RemoteImageCache()
     let cache = NSCache<NSString, UIImage>()
+    private let diskDir: URL
+    private let ioQueue = DispatchQueue(label: "com.fjordsports.logodisk", qos: .utility)
+
     private init() {
-        cache.countLimit = 400
+        cache.countLimit = 800
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        diskDir = caches.appendingPathComponent("FSportLogos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
+    }
+
+    private func fileURL(for url: URL) -> URL {
+        let digest = url.absoluteString.utf8.reduce(into: UInt64(14695981039346656037)) { hash, byte in
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return diskDir.appendingPathComponent("\(String(digest, radix: 16)).thumb")
+    }
+
+    func loadThumbnail(for url: URL, maxPixelSize: CGFloat = 144) async -> UIImage? {
+        let key = "\(url.absoluteString)|\(Int(maxPixelSize))" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let diskURL = fileURL(for: url)
+        if let diskImage = await Task.detached(priority: .utility, operation: { () -> UIImage? in
+            guard FileManager.default.fileExists(atPath: diskURL.path),
+                  let data = try? Data(contentsOf: diskURL) else { return nil }
+            return Self.downsample(data: data, maxPixelSize: maxPixelSize)
+        }).value {
+            cache.setObject(diskImage, forKey: key)
+            return diskImage
+        }
+
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            guard let img = await Task.detached(priority: .utility, operation: { () -> UIImage? in
+                let thumb = Self.downsample(data: data, maxPixelSize: maxPixelSize)
+                if let thumb, let png = thumb.pngData() {
+                    try? png.write(to: diskURL, options: .atomic)
+                }
+                return thumb
+            }).value else { return nil }
+            cache.setObject(img, forKey: key)
+            return img
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated private static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        return UIImage(data: data)
+    }
+
+    func diskCacheBytes() -> Int64 {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: diskDir, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        return files.reduce(0) { total, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return total + Int64(size)
+        }
+    }
+
+    func clearDiskCache() {
+        cache.removeAllObjects()
+        try? FileManager.default.removeItem(at: diskDir)
+        try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
+    }
+
+    func pruneIfNeeded(maxMB: Int) {
+        let limitBytes = Int64(maxMB) * 1024 * 1024
+        ioQueue.async { [diskDir] in
+            let fm = FileManager.default
+            guard let urls = try? fm.contentsOfDirectory(at: diskDir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
+            var total: Int64 = 0
+            var entries: [(url: URL, date: Date, size: Int64)] = []
+            for u in urls {
+                let vals = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let sz = Int64(vals?.fileSize ?? 0)
+                let dt = vals?.contentModificationDate ?? .distantPast
+                total += sz
+                entries.append((u, dt, sz))
+            }
+            guard total > limitBytes else { return }
+            entries.sort { $0.date < $1.date }
+            for entry in entries {
+                try? fm.removeItem(at: entry.url)
+                total -= entry.size
+                if total <= limitBytes { break }
+            }
+        }
     }
 }
 
 struct CachedLogoImage<Placeholder: View>: View {
     let url: URL?
+    var maxPixelSize: CGFloat = 144
     let placeholder: () -> Placeholder
 
     @State private var loadedImage: UIImage?
@@ -284,21 +417,10 @@ struct CachedLogoImage<Placeholder: View>: View {
                 loadedImage = nil
                 return
             }
-            let key = url.absoluteString as NSString
-            if let cached = RemoteImageCache.shared.cache.object(forKey: key) {
-                loadedImage = cached
-                return
-            }
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                if let img = UIImage(data: data) {
-                    RemoteImageCache.shared.cache.setObject(img, forKey: key)
-                    await MainActor.run {
-                        self.loadedImage = img
-                    }
+            if let img = await RemoteImageCache.shared.loadThumbnail(for: url, maxPixelSize: maxPixelSize) {
+                await MainActor.run {
+                    self.loadedImage = img
                 }
-            } catch {
-                // Keep placeholder silently on network error
             }
         }
     }

@@ -58,6 +58,7 @@ final class AppState: ObservableObject {
     @Published private(set) var recentChannels: [Channel] = []
     @Published private(set) var visibleCategories: [(name: String, count: Int, isPinned: Bool)] = []
     @Published private(set) var visibleCategorySummaries: [CategorySummary] = []
+    @Published private(set) var channelsByGroup: [String: [Channel]] = [:]
     @Published private(set) var leagueNetworks: [Channel] = []
     @Published private(set) var matchedChannelsByEventID: [String: [Channel]] = [:]
     @Published private(set) var matchedDetailsByEventID: [String: [MatchedChannel]] = [:]
@@ -66,6 +67,7 @@ final class AppState: ObservableObject {
 
     private var indexedAllChannels: [IndexedChannel] = []
     private var indexedFilteredChannels: [IndexedChannel] = []
+    private var indexedSportsChannels: [IndexedChannel] = []
     private var channelsByID: [String: Channel] = [:]
     private var reindexTask: Task<Void, Never>?
     private var filterTask: Task<Void, Never>?
@@ -118,6 +120,15 @@ final class AppState: ObservableObject {
     }
     @Published var useLocalCastRelay: Bool = false {
         didSet { UserDefaults.standard.set(useLocalCastRelay, forKey: "useLocalCastRelay") }
+    }
+    @Published var streamQualityCap: StreamQualityCap = .max {
+        didSet { UserDefaults.standard.set(streamQualityCap.rawValue, forKey: "streamQualityCap") }
+    }
+    @Published var maxCacheSizeMB: Int = 500 {
+        didSet {
+            UserDefaults.standard.set(maxCacheSizeMB, forKey: "maxCacheSizeMB")
+            RemoteImageCache.shared.pruneIfNeeded(maxMB: maxCacheSizeMB)
+        }
     }
     @Published var sleepTimer: SleepTimerOption = .off {
         didSet { configureSleepTimer() }
@@ -346,11 +357,16 @@ final class AppState: ObservableObject {
         let prioritizeQ = qualityPriorityEnabled
 
         filterTask = Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [Channel], [(name: String, count: Int, isPinned: Bool)], [CategorySummary], [Channel]) in
+            let result = await Task.detached(priority: .userInitiated) { () -> ([IndexedChannel], [IndexedChannel], [Channel], [String: [Channel]], [(name: String, count: Int, isPinned: Bool)], [CategorySummary], [Channel]) in
                 var filteredIdx: [IndexedChannel] = []
                 filteredIdx.reserveCapacity(allIndexed.count)
+                var sportsIdx: [IndexedChannel] = []
+                var byGroup: [String: [Channel]] = [:]
                 var counts: [String: Int] = [:]
                 var previewLogos: [String: [URL]] = [:]
+
+                // Broadcast networks that carry live games even outside "Sports" groups
+                let broadcastHints = ["abc", "cbs", "nbc", "fox", "tnt", "tbs", "usa", "ion", "espn", "sky", "dazn", "bein", "tsn", "sportsnet", "prime", "peacock", "paramount", "movistar", "tudn", "univision", "telemundo", "bbc", "itv", "premier"]
 
                 for item in allIndexed {
                     let group = item.channel.group
@@ -361,7 +377,13 @@ final class AppState: ObservableObject {
                         if !matchesRegion && !allowUnlabeled { continue }
                     }
                     filteredIdx.append(item)
+                    byGroup[group, default: []].append(item.channel)
                     counts[group, default: 0] += 1
+
+                    if item.isSportsOrEvent || broadcastHints.contains(where: { item.tokens.contains($0) }) {
+                        sportsIdx.append(item)
+                    }
+
                     if let logo = item.channel.logoURL {
                         var arr = previewLogos[group] ?? []
                         if arr.count < 4 && !arr.contains(logo) {
@@ -398,16 +420,19 @@ final class AppState: ObservableObject {
                     )
                 }
 
-                let networks = ChannelMatcher.detectLeagueNetworks(from: filteredIdx, prioritizeQuality: prioritizeQ)
-                return (filteredIdx, rawFiltered, sortedCats, summaries, networks)
+                let sportsPool = sportsIdx.isEmpty ? filteredIdx : sportsIdx
+                let networks = ChannelMatcher.detectLeagueNetworks(from: sportsPool, prioritizeQuality: prioritizeQ)
+                return (filteredIdx, sportsPool, rawFiltered, byGroup, sortedCats, summaries, networks)
             }.value
 
             guard !Task.isCancelled else { return }
             self.indexedFilteredChannels = result.0
-            self.filteredChannels = result.1
-            self.visibleCategories = result.2
-            self.visibleCategorySummaries = result.3
-            self.leagueNetworks = result.4
+            self.indexedSportsChannels = result.1
+            self.filteredChannels = result.2
+            self.channelsByGroup = result.3
+            self.visibleCategories = result.4
+            self.visibleCategorySummaries = result.5
+            self.leagueNetworks = result.6
             self.rebuildQuickLists()
             self.scheduleEventMatching()
         }
@@ -422,7 +447,7 @@ final class AppState: ObservableObject {
     private func scheduleEventMatching() {
         matchTask?.cancel()
         let events = allKnownEvents
-        let indexed = indexedFilteredChannels
+        let indexed = indexedSportsChannels.isEmpty ? indexedFilteredChannels : indexedSportsChannels
         let overrides = manualChannelOverrides
         let regions = selectedRegions
         let prioritizeQ = qualityPriorityEnabled
@@ -563,7 +588,8 @@ final class AppState: ObservableObject {
             minimizeStalling: minimizeStalling,
             bufferWhilePaused: bufferWhilePaused,
             autoReconnectSeconds: autoReconnectSeconds,
-            aspectMode: defaultAspectMode
+            aspectMode: defaultAspectMode,
+            qualityCap: streamQualityCap
         )
 
         // If connected to Chromecast, also send the stream to the TV
@@ -854,15 +880,31 @@ final class AppState: ObservableObject {
         isLoadingChannels = true
         lastError = nil
         var loaded: [Channel] = []
+        var firstError: String? = nil
 
-        for config in activeProviders {
-            do {
-                let items = try await PlaylistService.shared.fetchChannels(for: config)
-                loaded.append(contentsOf: items)
-            } catch {
-                lastError = "Failed to load \(config.name): \(error.localizedDescription)"
+        await withTaskGroup(of: (String, Result<[Channel], Error>).self) { group in
+            for config in activeProviders {
+                group.addTask {
+                    do {
+                        let items = try await PlaylistService.shared.fetchChannels(for: config)
+                        return (config.name, .success(items))
+                    } catch {
+                        return (config.name, .failure(error))
+                    }
+                }
+            }
+            for await (name, res) in group {
+                switch res {
+                case .success(let items):
+                    loaded.append(contentsOf: items)
+                case .failure(let err):
+                    if firstError == nil {
+                        firstError = "Failed to load \(name): \(err.localizedDescription)"
+                    }
+                }
             }
         }
+        if let firstError { lastError = firstError }
         let deduped = PlaylistService.deduplicate(loaded)
         channels = deduped
         lastPlaylistRefreshDate = Date()
@@ -999,7 +1041,9 @@ final class AppState: ObservableObject {
             cardGradientStyle: cardGradientStyle,
             useLocalCastRelay: useLocalCastRelay,
             excludedTitles: excludedTitles,
-            manualNetworkOverrides: manualNetworkOverrides
+            manualNetworkOverrides: manualNetworkOverrides,
+            streamQualityCap: streamQualityCap,
+            maxCacheSizeMB: maxCacheSizeMB
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1036,6 +1080,8 @@ final class AppState: ObservableObject {
         if let relay = payload.useLocalCastRelay { useLocalCastRelay = relay }
         if let excl = payload.excludedTitles { excludedTitles = excl }
         if let netOv = payload.manualNetworkOverrides { manualNetworkOverrides = netOv }
+        if let cap = payload.streamQualityCap { streamQualityCap = cap }
+        if let maxMB = payload.maxCacheSizeMB { maxCacheSizeMB = maxMB }
         pinnedTeamsOrder = Array(pinnedTeams).sorted()
     }
 
@@ -1114,5 +1160,21 @@ final class AppState: ObservableObject {
         if let netOv = ud.dictionary(forKey: "manualNetworkOverrides") as? [String: String] { manualNetworkOverrides = netOv }
         if let tLogos = ud.dictionary(forKey: "teamLogoCache") as? [String: String] { teamLogoCache = tLogos }
         if let tLeagues = ud.dictionary(forKey: "teamLeagueCache") as? [String: String] { teamLeagueCache = tLeagues }
+        if let capRaw = ud.string(forKey: "streamQualityCap"), let cap = StreamQualityCap(rawValue: capRaw) { streamQualityCap = cap }
+        let savedMaxMB = ud.integer(forKey: "maxCacheSizeMB")
+        if savedMaxMB > 0 { maxCacheSizeMB = savedMaxMB }
+        RemoteImageCache.shared.pruneIfNeeded(maxMB: maxCacheSizeMB)
+    }
+
+    func storageSummaryText() -> String {
+        let logoMB = Double(RemoteImageCache.shared.diskCacheBytes()) / (1024 * 1024)
+        let dbMB = Double(PlaylistService.shared.cacheSizeBytes()) / (1024 * 1024)
+        let urlMB = Double(URLCache.shared.currentDiskUsage) / (1024 * 1024)
+        return String(format: "Logos: %.1f MB • Channels: %.1f MB • HTTP: %.1f MB", logoMB, dbMB, urlMB)
+    }
+
+    func clearLogoDiskCache() {
+        RemoteImageCache.shared.clearDiskCache()
+        showToast("Logo disk cache cleared")
     }
 }

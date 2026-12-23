@@ -76,6 +76,10 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
     private var lastMinimizeStalling: Bool = true
     private var lastBufferWhilePaused: Bool = true
     private var lastAutoReconnectSeconds: Int = 8
+    private var lastQualityCap: StreamQualityCap = .max
+    private var cushionUpgradeTask: Task<Void, Never>?
+    private var stallObserver: NSObjectProtocol?
+    private var liveEdgeRecoveryAttempted: Bool = false
 
     private override init() {
         super.init()
@@ -102,10 +106,15 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         }
     }
 
+    func refreshAutoPiPRegistration() {
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+    }
+
     func startSystemPiPForBackgroundIfNeeded() {
         guard currentChannelID != nil, !isPaused, player.currentItem != nil else { return }
-        guard let pip = pipController, !pip.isPictureInPictureActive else { return }
-        if pip.isPictureInPicturePossible {
+        guard let pip = pipController else { return }
+        pip.canStartPictureInPictureAutomaticallyFromInline = true
+        if !pip.isPictureInPictureActive && pip.isPictureInPicturePossible {
             pip.startPictureInPicture()
         }
     }
@@ -117,6 +126,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         bufferWhilePaused: Bool,
         autoReconnectSeconds: Int,
         aspectMode: VideoAspectMode,
+        qualityCap: StreamQualityCap = .max,
         forceReload: Bool = false
     ) {
         if !forceReload && currentChannelID == channel.id && player.currentItem != nil {
@@ -131,8 +141,12 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         lastMinimizeStalling = minimizeStalling
         lastBufferWhilePaused = bufferWhilePaused
         lastAutoReconnectSeconds = autoReconnectSeconds
+        lastQualityCap = qualityCap
         self.aspectMode = aspectMode
 
+        cushionUpgradeTask?.cancel()
+        if let obs = stallObserver { NotificationCenter.default.removeObserver(obs) }
+        liveEdgeRecoveryAttempted = false
         stallTimer?.invalidate()
         stallElapsed = 0
         isPaused = false
@@ -147,13 +161,36 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         }
         let asset = AVURLAsset(url: channel.streamURL, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = bufferSeconds
+        // Two-stage buffering: fast 2s first-frame start, then upgrade to deep cushion once playing
+        item.preferredForwardBufferDuration = bufferSeconds > 0 ? min(2.0, bufferSeconds) : 0
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = bufferWhilePaused
+        item.startsOnFirstEligibleVariant = true
+        applyQualityCap(to: item, cap: qualityCap)
 
         player.automaticallyWaitsToMinimizeStalling = minimizeStalling
         player.isMuted = isMuted
         player.replaceCurrentItem(with: item)
         player.play()
+
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.attemptLiveEdgeRecovery()
+            }
+        }
+
+        if bufferSeconds > 2.0 {
+            cushionUpgradeTask = Task { [weak self, weak item] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, let self, let item else { return }
+                if self.player.timeControlStatus == .playing {
+                    item.preferredForwardBufferDuration = bufferSeconds
+                }
+            }
+        }
 
         inspectTracksAndTech(for: asset, channelID: channel.id)
         startStallMonitor(url: channel.streamURL, options: options)
@@ -226,7 +263,47 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         }
     }
 
+    private func applyQualityCap(to item: AVPlayerItem, cap: StreamQualityCap) {
+        if cap == .max {
+            item.preferredMaximumResolution = .zero
+            item.preferredPeakBitRate = 0
+        } else {
+            item.preferredMaximumResolution = cap.maxResolution
+            item.preferredPeakBitRate = cap.peakBitRate
+        }
+    }
+
+    private func attemptLiveEdgeRecovery() {
+        guard !liveEdgeRecoveryAttempted, let item = player.currentItem else { return }
+        liveEdgeRecoveryAttempted = true
+        if let range = item.seekableTimeRanges.last?.timeRangeValue, range.duration.isNumeric {
+            let edge = CMTimeAdd(range.start, range.duration)
+            let target = CMTimeSubtract(edge, CMTime(seconds: 1.5, preferredTimescale: 600))
+            if target.isNumeric && CMTimeGetSeconds(target) > 0 {
+                statusMessage = "Syncing live edge..."
+                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.player.play()
+                        self?.statusMessage = nil
+                    }
+                }
+            }
+        }
+    }
+
+    func streamHealthSummary() -> String {
+        guard let item = player.currentItem,
+              let event = item.accessLog()?.events.last else {
+            return "Buffer target: \(Int(lastBufferSeconds))s • Cap: \(lastQualityCap.rawValue)"
+        }
+        let mbps = event.indicatedBitrate > 0 ? String(format: "%.1f Mbps", event.indicatedBitrate / 1_000_000) : "Auto"
+        let bufSec = event.segmentsDownloadedDuration > 0 ? String(format: "%.0fs", event.segmentsDownloadedDuration) : "\(Int(lastBufferSeconds))s"
+        return "\(mbps) • Cushion: \(bufSec) • Drops: \(event.numberOfStalls)"
+    }
+
     func stop() {
+        cushionUpgradeTask?.cancel()
+        if let obs = stallObserver { NotificationCenter.default.removeObserver(obs); stallObserver = nil }
         stallTimer?.invalidate()
         stallTimer = nil
         stopSystemPiP()
@@ -398,6 +475,7 @@ struct PersistentVideoHostView: UIViewRepresentable {
                 pv.topAnchor.constraint(equalTo: host.topAnchor),
                 pv.bottomAnchor.constraint(equalTo: host.bottomAnchor)
             ])
+            PlaybackController.shared.refreshAutoPiPRegistration()
         }
     }
 }
@@ -691,6 +769,11 @@ struct PlayerView: View {
                                     } label: {
                                         Label("Reconnect Stream", systemImage: "arrow.clockwise")
                                     }
+                                    Button {
+                                        appState.showToast(playback.streamHealthSummary())
+                                    } label: {
+                                        Label("Stream Health & Buffer", systemImage: "gauge.with.dots.needle.67percent")
+                                    }
                                     Divider()
                                     ForEach(ExternalPlayerApp.allCases) { ext in
                                         Button {
@@ -777,11 +860,19 @@ struct InAppPiPOverlayView: View {
     var body: some View {
         let pipWidth: CGFloat = 224
         let pipHeight: CGFloat = 126
+        let fullWidth: CGFloat = max(UIScreen.main.bounds.width, 390)
+        let fullHeight: CGFloat = fullWidth * (9.0 / 16.0)
+        let scaleFactor: CGFloat = pipWidth / fullWidth
 
         ZStack {
             Color.black
 
+            // Keep AVPlayerLayer's real bounds full-width (16:9) and shrink visually via scaleEffect
+            // so iOS's canStartPictureInPictureAutomaticallyFromInline carries it outside the app on swipe-home!
             PersistentVideoHostView(aspectMode: .fill)
+                .frame(width: fullWidth, height: fullHeight)
+                .scaleEffect(scaleFactor)
+                .frame(width: pipWidth, height: pipHeight)
 
             if showOverlayControls && !playback.isSystemPiPActive {
                 VStack {

@@ -551,6 +551,20 @@ struct PlaybackSettingsView: View {
                         .pickerStyle(.menu)
                         .tint(appState.appTheme.accentColor)
                     }
+
+                    HStack {
+                        Text("Quality / Bitrate Cap")
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Picker("Quality / Bitrate Cap", selection: $appState.streamQualityCap) {
+                            ForEach(StreamQualityCap.allCases) { cap in
+                                Text(cap.rawValue).tag(cap)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(appState.appTheme.accentColor)
+                    }
                 }
                 .padding(16)
                 .fjordCard(cornerRadius: 18)
@@ -723,15 +737,55 @@ struct BackupSettingsView: View {
 
                     Divider().overlay(FjordTheme.border)
 
-                    Button {
-                        appState.clearChannelCache()
-                        appState.showToast("Channel cache cleared")
-                    } label: {
-                        Label("Clear Local Channel Cache", systemImage: "trash")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(FjordTheme.liveRed)
+                    Divider().overlay(FjordTheme.border)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("On-Device Storage & Cache")
+                            .font(.caption.bold())
+                            .foregroundStyle(appState.appTheme.secondaryAccent)
+                        Text(appState.storageSummaryText())
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(FjordTheme.mutedText)
+
+                        HStack {
+                            Text("Logo Cache Limit")
+                                .font(.subheadline)
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Picker("Logo Cache Limit", selection: $appState.maxCacheSizeMB) {
+                                Text("250 MB").tag(250)
+                                Text("500 MB").tag(500)
+                                Text("1024 MB").tag(1024)
+                            }
+                            .pickerStyle(.menu)
+                            .tint(appState.appTheme.accentColor)
+                        }
                     }
-                    .buttonStyle(.plain)
+
+                    Divider().overlay(FjordTheme.border)
+
+                    HStack(spacing: 16) {
+                        Button {
+                            appState.clearLogoDiskCache()
+                        } label: {
+                            Label("Clear Logo Cache", systemImage: "photo.on.rectangle.angled")
+                                .font(.caption.bold())
+                                .foregroundStyle(FjordTheme.amber)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            appState.clearChannelCache()
+                            appState.showToast("Channel cache cleared")
+                        } label: {
+                            Label("Clear Channel Cache", systemImage: "trash")
+                                .font(.caption.bold())
+                                .foregroundStyle(FjordTheme.liveRed)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(16)
                 .fjordCard(cornerRadius: 18)

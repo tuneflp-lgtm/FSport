@@ -149,6 +149,8 @@ enum BufferPreset: Int, Codable, CaseIterable, Identifiable {
     case balanced = 10
     case antiFreeze = 20
     case max = 30
+    case deep45 = 45
+    case deep60 = 60
 
     var id: Int { rawValue }
     var label: String {
@@ -158,6 +160,8 @@ enum BufferPreset: Int, Codable, CaseIterable, Identifiable {
         case .balanced: return "Balanced (10s)"
         case .antiFreeze: return "Anti-Freeze (20s)"
         case .max: return "Max (30s)"
+        case .deep45: return "Deep Cushion (45s)"
+        case .deep60: return "Ultra Cushion (60s)"
         }
     }
 
@@ -353,6 +357,8 @@ struct AppBackupPayload: Codable {
     var useLocalCastRelay: Bool?
     var excludedTitles: [String]?
     var manualNetworkOverrides: [String: String]?
+    var streamQualityCap: StreamQualityCap?
+    var maxCacheSizeMB: Int?
 }
 
 // MARK: - Sports Hub Models
@@ -1097,6 +1103,33 @@ struct SportsNetworkDefinition: Identifiable, Hashable {
         return order.compactMap { sport in
             let items = catalog.filter { $0.sportGroup == sport }
             return items.isEmpty ? nil : (sport: sport, networks: items)
+        }
+    }
+}
+
+
+// MARK: - v10 Adaptive Quality Cap & On-Device Cache Budget
+
+enum StreamQualityCap: String, Codable, CaseIterable, Identifiable {
+    case max = "Max (4K/UHD)"
+    case fhd1080 = "1080p Smooth"
+    case saver720 = "720p Data Saver"
+
+    var id: String { rawValue }
+
+    var maxResolution: CGSize {
+        switch self {
+        case .max: return .zero
+        case .fhd1080: return CGSize(width: 1920, height: 1080)
+        case .saver720: return CGSize(width: 1280, height: 720)
+        }
+    }
+
+    var peakBitRate: Double {
+        switch self {
+        case .max: return 0
+        case .fhd1080: return 6_500_000
+        case .saver720: return 3_200_000
         }
     }
 }

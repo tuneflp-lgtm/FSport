@@ -20,9 +20,7 @@ struct SportsHubView: View {
     @State private var allHeroIndex: Int = 0
 
     private var currentTimeString: String {
-        let df = DateFormatter()
-        df.dateFormat = "h:mma"
-        return df.string(from: Date()).uppercased()
+        return NuvioDateFormatters.clockShort.string(from: Date()).uppercased()
     }
 
     private func matchesInlineQuery(_ event: SportEvent) -> Bool {
@@ -996,9 +994,7 @@ struct SportsHubView: View {
         case 1: return "Tomorrow"
         default:
             let d = Calendar.current.date(byAdding: .day, value: offset, to: Date()) ?? Date()
-            let df = DateFormatter()
-            df.dateFormat = "EEE d"
-            return df.string(from: d)
+            return NuvioDateFormatters.dayPill.string(from: d)
         }
     }
 }
@@ -1028,9 +1024,7 @@ struct NuvioMyTeamsHeroCard: View {
     private var formattedKickoff: String {
         if event.isLive { return "LIVE • \(event.statusText)" }
         if event.state == .post { return event.statusText }
-        let df = DateFormatter()
-        df.dateFormat = "EEE d MMM h:mm a"
-        return df.string(from: event.startTime)
+        return NuvioDateFormatters.cardKickoff.string(from: event.startTime)
     }
 
     var body: some View {
@@ -1178,9 +1172,7 @@ struct NuvioAllEventsHeroCard: View {
     }
 
     private var formattedKickoff: String {
-        let df = DateFormatter()
-        df.dateFormat = "EEE d MMM h:mm a"
-        return df.string(from: event.startTime)
+        return NuvioDateFormatters.cardKickoff.string(from: event.startTime)
     }
 
     var body: some View {
@@ -1594,9 +1586,7 @@ struct NuvioGradientMatchCard: View {
     private var formattedKickoff: String {
         if event.isLive { return "LIVE • \(event.statusText)" }
         if event.state == .post { return event.statusText }
-        let df = DateFormatter()
-        df.dateFormat = "EEE d MMM h:mm a"
-        return df.string(from: event.startTime)
+        return NuvioDateFormatters.cardKickoff.string(from: event.startTime)
     }
 
     var body: some View {

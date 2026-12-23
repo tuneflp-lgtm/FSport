@@ -2,7 +2,17 @@ import Foundation
 
 final class PlaylistService {
     static let shared = PlaylistService()
-    private init() {}
+    private init() {
+        let mem = 40 * 1024 * 1024
+        let disk = 250 * 1024 * 1024
+        URLCache.shared = URLCache(memoryCapacity: mem, diskCapacity: disk, diskPath: "FSportURLCache")
+    }
+
+    func cacheSizeBytes() -> Int64 {
+        let fm = FileManager.default
+        let vals = try? fm.attributesOfItem(atPath: cacheURL.path)
+        return (vals?[.size] as? NSNumber)?.int64Value ?? 0
+    }
 
     private var cacheURL: URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
